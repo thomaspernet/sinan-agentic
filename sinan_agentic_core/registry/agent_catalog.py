@@ -273,6 +273,30 @@ def _parse_tool_groups(raw: dict[str, list[str]] | None) -> dict[str, list[str]]
     return validate_declared(_DeclaredToolGroups, "The 'tool_groups' block", declared).root
 
 
+class _DeclaredAgents(RootModel[dict[str, dict[str, Any]]]):
+    """The top-level ``agents:`` block: each agent's name and the entry it declares.
+
+    A root model, as :class:`_DeclaredToolGroups` is: its keys are the agent
+    names the YAML declares. Each entry's own keys are validated by the parsers
+    that read them.
+    """
+
+
+def _parse_agents(raw: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Validate the ``agents:`` block and return a copy the caller does not share.
+
+    A null block declares no agent. The copy is deep, so a later edit to a value
+    nested in an entry of *raw* cannot reach the result.
+
+    Raises:
+        ValueError: When the block is not a mapping (``agents: [chatbot]``) or
+            an agent's entry is not a mapping (``agents: {chatbot: oops}``).
+            The message names the block and the agent.
+    """
+    declared = {} if raw is None else raw
+    return copy.deepcopy(validate_declared(_DeclaredAgents, "The 'agents' block", declared).root)
+
+
 class _ToolEntry(BaseModel):
     """One entry of a declared tools list: a tool, possibly conditional, or a tool group.
 
@@ -654,7 +678,7 @@ class AgentCatalog:
     def __init__(
         self,
         tool_groups: dict[str, list[str]] | None,
-        raw_agents: dict[str, dict[str, Any]],
+        raw_agents: dict[str, dict[str, Any]] | None,
         knowledge: dict[str, str] | None = None,
         raw_mcp_servers: dict[str, dict[str, Any]] | None = None,
         model_defaults: dict[str, Any] | None = None,
@@ -672,7 +696,8 @@ class AgentCatalog:
         Args:
             tool_groups: Named tool sets, referenced via ``group: name``. None
                 declares no group.
-            raw_agents: Raw agent entries, keyed by agent name.
+            raw_agents: Raw agent entries, keyed by agent name. None declares
+                no agent.
             knowledge: Pre-loaded knowledge text, keyed by scope name.
             raw_mcp_servers: Raw ``mcp_servers`` blocks, keyed by server name.
             model_defaults: The raw top-level ``defaults:`` block — the
@@ -681,7 +706,8 @@ class AgentCatalog:
 
         Raises:
             ValueError: When the ``tool_groups`` block is not a mapping of
-                group names to lists of tool names, when an agent is missing its
+                group names to lists of tool names, when the ``agents`` block is
+                not a mapping of agent names to entry mappings, when an agent is missing its
                 ``model`` or ``description``, or declares a ``guardrails``, ``max_turns``,
                 ``error_recovery``, ``invalid_output_recovery``,
                 ``model_timeout`` or ``tool_rules`` value ``AgentYamlEntry``
@@ -706,7 +732,7 @@ class AgentCatalog:
                 named as the group's entry (``nav.1``), not as the agent's.
         """
         self._tool_groups: dict[str, list[str]] = _parse_tool_groups(tool_groups)
-        self._raw_agents: dict[str, dict[str, Any]] = copy.deepcopy(raw_agents)
+        self._raw_agents: dict[str, dict[str, Any]] = _parse_agents(raw_agents)
         self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
 
         defaults = validate_declared(
@@ -962,7 +988,8 @@ def load_agent_catalog(
 
     Raises:
         ValueError: When the ``tool_groups`` block is not a mapping of group
-            names to lists of tool names, when an agent is missing its
+            names to lists of tool names, when the ``agents`` block is not a
+            mapping of agent names to entry mappings, when an agent is missing its
             ``model`` or ``description`` or declares an invalid ``guardrails``, ``max_turns``,
             ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
             or ``tool_rules``, when the ``defaults:`` block or an agent declares
@@ -997,7 +1024,7 @@ def load_agent_catalog(
 
     return AgentCatalog(
         tool_groups=data.get("tool_groups"),
-        raw_agents=data.get("agents", {}),
+        raw_agents=data.get("agents"),
         knowledge=knowledge,
         raw_mcp_servers=data.get("mcp_servers", {}),
         model_defaults=data.get("defaults"),
