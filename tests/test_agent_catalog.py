@@ -2035,13 +2035,15 @@ class TestHostedTools:
 
         assert catalog.get("analyst").hosted_tools == [CodeInterpreterSettings()]
 
-    def test_an_unknown_hosted_tool_fails_the_load_naming_agent_and_entry(self) -> None:
+    def test_an_unknown_hosted_tool_fails_the_load_naming_agent_and_position(self) -> None:
         with pytest.raises(
             ValueError,
-            match=r"Agent 'analyst' hosted_tools\[1\] names unknown hosted tool 'code_interpeter'"
-            r".*Available: code_interpreter",
-        ):
+            match=r"Agent 'analyst' has an invalid 'hosted_tools.1.name': "
+            r".*unknown hosted tool; available: code_interpreter \(got 'code_interpeter'\)",
+        ) as excinfo:
             self._catalog(["code_interpreter", "code_interpeter"])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     @pytest.mark.parametrize(
         ("config", "message"),
@@ -2056,38 +2058,55 @@ class TestHostedTools:
                 {"container_id": "cntr_123", "memory_limit": "4g"},
                 r"is invalid: .*cannot be combined with container_id",
             ),
-            ("4g", r"is invalid: .*dictionary"),
         ],
     )
     def test_invalid_settings_fail_the_load_naming_agent_and_entry(
         self, config: Any, message: str
     ) -> None:
         with pytest.raises(
-            ValueError, match=rf"Agent 'analyst' hosted_tools\[0\] \(code_interpreter\) {message}"
-        ):
+            ValueError, match=rf"Agent 'analyst' hosted_tools.0 \(code_interpreter\) {message}"
+        ) as excinfo:
             self._catalog([{"name": "code_interpreter", "config": config}])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     @pytest.mark.parametrize(
         ("hosted_tools", "message"),
         [
-            ("code_interpreter", r"Agent 'analyst' has invalid 'hosted_tools'.*got str"),
-            ([{"config": {}}], r"hosted_tools\[0\] is missing the required 'name' key"),
+            (
+                "code_interpreter",
+                r"Agent 'analyst' has an invalid 'hosted_tools': "
+                r"Input should be a valid list \(got 'code_interpreter'\)",
+            ),
+            ([5], r"Agent 'analyst' has an invalid 'hosted_tools.0': .* \(got 5\)"),
+            (
+                ["code_interpreter", {"config": {}}],
+                r"Agent 'analyst' has an invalid 'hosted_tools.1.name': Field required",
+            ),
             (
                 [{"name": "code_interpreter", "settings": {}}],
-                r"hosted_tools\[0\] has unknown keys \['settings'\]",
+                r"Agent 'analyst' has an invalid 'hosted_tools.0.settings': "
+                r"Extra inputs are not permitted",
             ),
-            ([42], r"hosted_tools\[0\] must be a hosted tool name or mapping, got int"),
             (
                 [{"name": ["code_interpreter"]}],
-                r"hosted_tools\[0\] has a 'name' that is not a string",
+                r"Agent 'analyst' has an invalid 'hosted_tools.0.name': "
+                r"Input should be a valid string",
+            ),
+            (
+                [{"name": "code_interpreter", "config": "4g"}],
+                r"Agent 'analyst' has an invalid 'hosted_tools.0.config': "
+                r"Input should be a valid dictionary",
             ),
         ],
     )
-    def test_a_malformed_list_fails_the_load_naming_agent_and_entry(
+    def test_a_malformed_list_fails_the_load_naming_agent_and_position(
         self, hosted_tools: Any, message: str
     ) -> None:
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as excinfo:
             self._catalog(hosted_tools)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     def test_loads_from_yaml(self, tmp_path) -> None:
         path = tmp_path / "agents.yaml"
@@ -2125,5 +2144,7 @@ class TestHostedTools:
                     hosted_tools:
                       - web_crawler
             """))
-        with pytest.raises(ValueError, match=r"Agent 'analyst' hosted_tools\[0\].*'web_crawler'"):
+        with pytest.raises(
+            ValueError, match=r"Agent 'analyst' has an invalid 'hosted_tools.0.name'.*'web_crawler'"
+        ):
             load_agent_catalog(path)
