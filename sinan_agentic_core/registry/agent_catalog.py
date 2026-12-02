@@ -221,30 +221,31 @@ def _resolve_tools(
     raw_tools: list[Any],
     tool_groups: dict[str, list[str]],
     config: object | None,
-) -> list[str]:
-    """Resolve mixed tool entries into a plain string list.
+) -> list[Any]:
+    """Resolve mixed tool entries into the list of tool names they stand for.
 
     Supported entry formats:
       - ``"tool_name"`` — included as-is
       - ``{group: "group_name"}`` — expanded from *tool_groups*
       - ``{tool: "tool_name", when: "dot.path"}`` — included if condition is truthy
+
+    Any other entry is included as-is, as is the value a conditional entry
+    names, so the model built from the list rejects a non-name by its position
+    instead of it being dropped here.
     """
-    resolved: list[str] = []
+    resolved: list[Any] = []
     for item in raw_tools:
-        if isinstance(item, str):
+        if isinstance(item, dict) and "group" in item:
+            group_name = item["group"]
+            if group_name not in tool_groups:
+                available = ", ".join(sorted(tool_groups.keys()))
+                raise KeyError(f"Tool group '{group_name}' not found. " f"Available: {available}")
+            resolved.extend(tool_groups[group_name])
+        elif isinstance(item, dict) and "tool" in item:
+            if _check_condition(item.get("when"), config):
+                resolved.append(item["tool"])
+        else:
             resolved.append(item)
-        elif isinstance(item, dict):
-            if "group" in item:
-                group_name = item["group"]
-                if group_name not in tool_groups:
-                    available = ", ".join(sorted(tool_groups.keys()))
-                    raise KeyError(
-                        f"Tool group '{group_name}' not found. " f"Available: {available}"
-                    )
-                resolved.extend(tool_groups[group_name])
-            elif "tool" in item:
-                if _check_condition(item.get("when"), config):
-                    resolved.append(item["tool"])
     return resolved
 
 
@@ -390,7 +391,7 @@ def _parse_declared_entry_keys(agent_name: str, raw: dict[str, Any]) -> dict[str
 
 
 def _validate_mcp_server(
-    name: str, block: Any, tools: list[str], write_tools: list[str]
+    name: str, block: Any, tools: list[Any], write_tools: list[Any]
 ) -> "MCPServerConfig":
     """Validate the ``mcp_servers`` block *name* as an ``MCPServerConfig``.
 
@@ -606,6 +607,12 @@ class AgentCatalog:
         The returned entry owns everything it carries: editing it — including a
         value nested inside ``tool_rules`` or a capability's ``config`` — cannot
         change the catalog or another entry resolved from it.
+
+        Raises:
+            KeyError: If the agent is not defined in agents.yaml, or its tools
+                reference an unknown tool group.
+            ValueError: If the resolved tools list is not a list of tool names.
+                The rest of the entry was validated when the catalog loaded.
         """
         if name not in self._raw_agents:
             available = ", ".join(sorted(self._raw_agents.keys()))
@@ -625,18 +632,24 @@ class AgentCatalog:
         capabilities = _parse_capabilities(name, raw.get("capabilities", []))
         declared = self._declared_model_settings[name]
 
-        return AgentYamlEntry(
-            **entry_keys,
-            tools=_resolve_tools(raw.get("tools", []), self._tool_groups, config),
-            knowledge_text=_resolve_knowledge(raw.get("knowledge", []), self._knowledge),
-            turn_budget=blocks.turn_budget,
-            model_retry=blocks.model_retry,
-            tool_output_trim=blocks.tool_output_trim,
-            capabilities=capabilities,
-            effort=declared.effort,
-            verbosity=declared.verbosity,
-            reasoning_summary=declared.reasoning_summary,
-            hosted_tools=list(self._hosted_tools[name]),
+        # The tools list resolves against *config*, so it is validated here rather
+        # than at load, through the same helper the load uses for everything else.
+        return validate_declared(
+            AgentYamlEntry,
+            f"Agent '{name}'",
+            {
+                **entry_keys,
+                "tools": _resolve_tools(raw.get("tools", []), self._tool_groups, config),
+                "knowledge_text": _resolve_knowledge(raw.get("knowledge", []), self._knowledge),
+                "turn_budget": blocks.turn_budget,
+                "model_retry": blocks.model_retry,
+                "tool_output_trim": blocks.tool_output_trim,
+                "capabilities": capabilities,
+                "effort": declared.effort,
+                "verbosity": declared.verbosity,
+                "reasoning_summary": declared.reasoning_summary,
+                "hosted_tools": list(self._hosted_tools[name]),
+            },
         )
 
     def is_enabled(

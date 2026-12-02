@@ -167,6 +167,10 @@ class TestResolveTools:
     def test_empty_list(self):
         assert _resolve_tools([], {}, None) == []
 
+    def test_an_unrecognised_entry_is_kept_for_the_model_to_reject(self):
+        raw = ["think", 5, {"name": "web_search"}]
+        assert _resolve_tools(raw, {}, None) == ["think", 5, {"name": "web_search"}]
+
 
 # ---------------------------------------------------------------------------
 # AgentCatalog
@@ -1518,6 +1522,48 @@ class TestDeclaredEntryKeysAreValidatedAtLoad:
             """))
         with pytest.raises(ValueError, match=r"Agent 'researcher' has an invalid 'max_turns'"):
             load_agent_catalog(path)
+
+
+class TestResolvedToolsAreValidatedOnGet:
+    """The tools list resolves against the config, so get() validates it, naming the agent."""
+
+    @staticmethod
+    def _catalog(tools: list[Any]) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "researcher": {"model": "fast", "description": "Reads papers", "tools": tools},
+            },
+        )
+
+    def test_a_tool_that_is_not_a_name_fails(self) -> None:
+        catalog = self._catalog(["discover", 5])
+
+        with pytest.raises(
+            ValueError,
+            match=r"Agent 'researcher' has an invalid 'tools.1': "
+            r"Input should be a valid string \(got 5\)",
+        ) as excinfo:
+            catalog.get("researcher")
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_conditional_tool_resolving_to_a_non_name_fails(self) -> None:
+        catalog = self._catalog([{"tool": 42, "when": "enabled"}])
+
+        with pytest.raises(
+            ValueError,
+            match=r"Agent 'researcher' has an invalid 'tools.0': "
+            r"Input should be a valid string \(got 42\)",
+        ) as excinfo:
+            catalog.get("researcher", config=_make_config(enabled=True))
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_conditional_tool_left_out_by_the_config_is_not_validated(self) -> None:
+        catalog = self._catalog([{"tool": 42, "when": "enabled"}])
+
+        assert catalog.get("researcher", config=_make_config(enabled=False)).tools == []
 
 
 class TestResolvedOptionalBlocksAreOwned:
