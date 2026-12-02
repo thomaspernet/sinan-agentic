@@ -21,6 +21,11 @@ prompt prefix only when they share a key, and the SDK generates one only for an
 official OpenAI client — so a consumer on Azure, or one grouping turns its own
 way, names it here.
 
+All three accept ``effort`` and ``verbosity`` too, for a turn where the user
+picks how hard the model thinks or how long it answers. Each replaces only the
+field it names: what the agent declared — its reasoning summary, retry policy,
+timeout — stays in place.
+
 A failure never reaches the caller as an exception, so each of the three
 reports *why* it failed: the caught error is classified into a
 ``RunErrorKind`` and travels as ``error_kind`` beside the rendered message.
@@ -57,7 +62,12 @@ from typing import Any
 from agents import Agent, ItemHelpers, Runner
 from openai.types.responses import ResponseTextDeltaEvent
 
-from ..core.model_settings import apply_prompt_cache_key
+from ..core.model_settings import (
+    ReasoningEffort,
+    Verbosity,
+    apply_prompt_cache_key,
+    apply_run_model_settings,
+)
 from ..core.output_recovery import build_error_handlers
 from ..core.reasoning import (
     reasoning_event,
@@ -81,18 +91,23 @@ def _resolve_agent(
     agent_name: str | None,
     model_override: str | None = None,
     prompt_cache_key: str | None = None,
+    effort: ReasoningEffort | None = None,
+    verbosity: Verbosity | None = None,
 ) -> Agent:
     """Return a ready-to-run Agent, either pre-built or from the registry.
 
-    A prompt cache key is applied after the agent is resolved, so it reaches a
-    pre-built agent and a registry-resolved one on the same terms. The caller's
-    own agent is never mutated — the key lands on a clone.
+    A prompt cache key and the turn's effort and verbosity are applied after the
+    agent is resolved, so they reach a pre-built agent and a registry-resolved
+    one on the same terms. The caller's own agent is never mutated — they land
+    on a clone.
 
     Args:
         agent: Pre-built Agent instance (takes priority).
         agent_name: Registry name, used when *agent* is ``None``.
         model_override: Override model (only applies to registry lookup).
         prompt_cache_key: Prompt-cache shard this agent's model calls route to.
+        effort: Reasoning effort for this turn, or None to keep the agent's own.
+        verbosity: Answer length for this turn, or None to keep the agent's own.
 
     Returns:
         An ``Agent`` instance.
@@ -107,11 +122,13 @@ def _resolve_agent(
     else:
         raise ValueError("Provide either 'agent' (pre-built) or 'agent_name' (registry lookup)")
 
-    if prompt_cache_key is None:
+    if prompt_cache_key is None and effort is None and verbosity is None:
         return resolved
-    return resolved.clone(
-        model_settings=apply_prompt_cache_key(resolved.model_settings, prompt_cache_key)
+    model_settings = apply_run_model_settings(
+        resolved.model_settings, effort=effort, verbosity=verbosity
     )
+    model_settings = apply_prompt_cache_key(model_settings, prompt_cache_key)
+    return resolved.clone(model_settings=model_settings)
 
 
 async def chat(
@@ -122,6 +139,8 @@ async def chat(
     model_override: str | None = None,
     agent: Agent | None = None,
     prompt_cache_key: str | None = None,
+    effort: ReasoningEffort | None = None,
+    verbosity: Verbosity | None = None,
 ) -> dict[str, Any]:
     """Run a single chat turn (non-streaming).
 
@@ -137,6 +156,9 @@ async def chat(
         prompt_cache_key: Prompt-cache shard this turn's model calls route to.
             Turns of one conversation reuse the provider's cached prompt prefix
             only when they share a key.
+        effort: Reasoning effort for this turn, replacing the agent's own. Its
+            other settings stay as declared.
+        verbosity: Answer length for this turn, on the same terms as *effort*.
 
     Returns:
         ``{"success": True, "response": str, "session_id": str, "tools_called": list,
@@ -147,15 +169,18 @@ async def chat(
         the check that rejected the run.
 
         ``reasoning`` carries what the model said about its own thinking, one
-        entry per thought. It is empty unless the caller asked for it — a
-        reasoning model with ``Reasoning(summary="auto")`` in its
-        ``model_settings`` — and empty on a turn the model had nothing to say
-        about, which is normal rather than a loss.
+        entry per thought. It is empty unless the agent asked for it — a
+        reasoning model declaring ``reasoning_summary`` in ``agents.yaml``, or
+        carrying ``Reasoning(summary="auto")`` in its ``model_settings`` — and
+        empty on a turn the model had nothing to say about, which is normal
+        rather than a loss.
     """
     if session is None:
         raise ValueError("'session' is required")
     try:
-        resolved = _resolve_agent(agent, agent_name, model_override, prompt_cache_key)
+        resolved = _resolve_agent(
+            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+        )
 
         await session.add_items([{"role": "user", "content": message}])
         history = await session.get_items()
@@ -200,6 +225,8 @@ async def chat_with_hooks(
     model_override: str | None = None,
     agent: Agent | None = None,
     prompt_cache_key: str | None = None,
+    effort: ReasoningEffort | None = None,
+    verbosity: Verbosity | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Chat with real-time tool-call notifications via ``RunHooks``.
 
@@ -218,6 +245,9 @@ async def chat_with_hooks(
         prompt_cache_key: Prompt-cache shard this turn's model calls route to.
             Turns of one conversation reuse the provider's cached prompt prefix
             only when they share a key.
+        effort: Reasoning effort for this turn, replacing the agent's own. Its
+            other settings stay as declared.
+        verbosity: Answer length for this turn, on the same terms as *effort*.
 
     Yields:
         Event dicts with an ``"event"`` key and a ``"data"`` dict::
@@ -238,7 +268,7 @@ async def chat_with_hooks(
         thinking, one entry per thought. Because this path runs the agent to
         completion rather than streaming its tokens, the whole summary arrives
         at once, just before the answer — ``chat_streamed()`` is the path that
-        delivers it as it is written. It is skipped entirely when the caller did
+        delivers it as it is written. It is skipped entirely when the agent did
         not ask for a summary, or on a turn the model had nothing to say about.
 
         The ``answer`` payload owns its ``tools_called`` list: it is copied out
@@ -255,7 +285,9 @@ async def chat_with_hooks(
     try:
         yield {"event": "thinking", "data": {"message": "Analyzing your question..."}}
 
-        resolved = _resolve_agent(agent, agent_name, model_override, prompt_cache_key)
+        resolved = _resolve_agent(
+            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+        )
         await session.add_items([{"role": "user", "content": message}])
         history = await session.get_items()
 
@@ -325,6 +357,8 @@ async def chat_streamed(
     model_override: str | None = None,
     agent: Agent | None = None,
     prompt_cache_key: str | None = None,
+    effort: ReasoningEffort | None = None,
+    verbosity: Verbosity | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Chat with token-level streaming via ``Runner.run_streamed()``.
 
@@ -343,6 +377,9 @@ async def chat_streamed(
         prompt_cache_key: Prompt-cache shard this turn's model calls route to.
             Turns of one conversation reuse the provider's cached prompt prefix
             only when they share a key.
+        effort: Reasoning effort for this turn, replacing the agent's own. Its
+            other settings stay as declared.
+        verbosity: Answer length for this turn, on the same terms as *effort*.
 
     Yields:
         Event dicts::
@@ -370,7 +407,8 @@ async def chat_streamed(
         are plain tool names.
 
         The reasoning events carry what the model says about its own thinking.
-        They appear only when the caller asked for it — a reasoning model with
+        They appear only when the agent asked for it — a reasoning model
+        declaring ``reasoning_summary`` in ``agents.yaml``, or carrying
         ``Reasoning(summary="auto")`` in its ``model_settings`` — and a turn the
         model had nothing to say about yields none, which is normal rather than
         a dropped event. A summary arrives one thought per part: ``index`` names
@@ -383,7 +421,9 @@ async def chat_streamed(
     if session is None:
         raise ValueError("'session' is required")
     try:
-        resolved = _resolve_agent(agent, agent_name, model_override, prompt_cache_key)
+        resolved = _resolve_agent(
+            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+        )
         await session.add_items([{"role": "user", "content": message}])
         history = await session.get_items()
 

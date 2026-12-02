@@ -10,6 +10,10 @@ Features:
   - Knowledge files: optional ``knowledge/`` directory with per-scope YAML files.
     Agents reference scopes via ``knowledge: [global, chatbot]`` in their entry.
     Content is loaded once at startup and cached on ``AgentYamlEntry.knowledge_text``.
+  - Model settings: ``effort``, ``verbosity`` and ``reasoning_summary`` on an
+    agent, with a top-level ``defaults:`` block covering every agent that
+    declares none. Validated when the catalog loads; ``get()`` returns the
+    effective values.
 
 Usage::
 
@@ -33,10 +37,11 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..core.capabilities import Capability
 from ..core.model_retry import ModelRetryConfig
+from ..core.model_settings import ReasoningEffort, ReasoningSummary, Verbosity
 from ..core.tool_error_recovery import ToolErrorRecovery, build_tool_error_recovery
 from ..core.tool_output_trim import ToolOutputTrimConfig
 from ..core.turn_budget import TurnBudget, TurnBudgetConfig, build_turn_budget
@@ -71,6 +76,22 @@ class CapabilityRef(BaseModel):
     config: dict[str, Any] = {}
 
 
+class DeclaredModelSettings(BaseModel):
+    """How hard the model thinks, how long it answers and whether it narrates.
+
+    The shape of the top-level ``defaults:`` block and of the same three keys on
+    an agent entry. Every field is optional: an unset one leaves the SDK default
+    in place. Unknown keys are rejected, so a misspelt key in ``defaults:`` fails
+    the load instead of being ignored.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    effort: ReasoningEffort | None = None
+    verbosity: Verbosity | None = None
+    reasoning_summary: ReasoningSummary | None = None
+
+
 class AgentYamlEntry(BaseModel):
     """Resolved agent entry — tools are plain strings."""
 
@@ -90,7 +111,9 @@ class AgentYamlEntry(BaseModel):
     model_timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     tool_output_trim: ToolOutputTrimConfig | None = None
     capabilities: list[CapabilityRef] = []
-    effort: str | None = None
+    effort: ReasoningEffort | None = None
+    verbosity: Verbosity | None = None
+    reasoning_summary: ReasoningSummary | None = None
     tool_rules: dict[str, dict[str, Any]] = {}
 
     def build_turn_budget(self) -> TurnBudget | None:
@@ -274,6 +297,45 @@ def _parse_optional_block(
 
 
 # ---------------------------------------------------------------------------
+# Declared model settings resolution
+# ---------------------------------------------------------------------------
+
+
+def _parse_declared_model_settings(owner: str, raw: dict[str, Any]) -> DeclaredModelSettings:
+    """Validate *raw* as a :class:`DeclaredModelSettings`, naming *owner* and the key on failure.
+
+    Raises:
+        ValueError: When a value is not one the model accepts (``effort: hihg``)
+            or, through ``extra="forbid"``, when *raw* carries a key the block
+            does not define.
+    """
+    try:
+        return DeclaredModelSettings(**raw)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        key = ".".join(str(part) for part in error["loc"])
+        raise ValueError(
+            f"{owner} has an invalid '{key}': {error['msg']} (got {error.get('input')!r})"
+        ) from exc
+
+
+def _resolve_declared_model_settings(
+    agent_name: str, raw_agent: dict[str, Any], defaults: DeclaredModelSettings
+) -> DeclaredModelSettings:
+    """The agent's effective declared model settings: its own keys over *defaults*.
+
+    A key the agent leaves out, or sets to null, falls back to the default.
+    """
+    declared = {
+        key: raw_agent[key]
+        for key in DeclaredModelSettings.model_fields
+        if raw_agent.get(key) is not None
+    }
+    own = _parse_declared_model_settings(f"Agent '{agent_name}'", declared)
+    return defaults.model_copy(update=own.model_dump(exclude_none=True))
+
+
+# ---------------------------------------------------------------------------
 # Catalog
 # ---------------------------------------------------------------------------
 
@@ -298,6 +360,7 @@ class AgentCatalog:
         raw_agents: dict[str, dict[str, Any]],
         knowledge: dict[str, str] | None = None,
         raw_mcp_servers: dict[str, dict[str, Any]] | None = None,
+        model_defaults: dict[str, Any] | None = None,
     ) -> None:
         """Build a catalog over already-parsed YAML data.
 
@@ -313,11 +376,28 @@ class AgentCatalog:
             raw_agents: Raw agent entries, keyed by agent name.
             knowledge: Pre-loaded knowledge text, keyed by scope name.
             raw_mcp_servers: Raw ``mcp_servers`` blocks, keyed by server name.
+            model_defaults: The raw top-level ``defaults:`` block — the
+                ``effort``, ``verbosity`` and ``reasoning_summary`` every agent
+                that declares none of its own inherits.
+
+        Raises:
+            ValueError: When the ``defaults:`` block or an agent declares an
+                ``effort``, ``verbosity`` or ``reasoning_summary`` the model does
+                not accept. The message names the agent (or the block) and the
+                key, so a typo fails the load rather than a run.
         """
         self._tool_groups: dict[str, list[str]] = copy.deepcopy(tool_groups)
         self._raw_agents: dict[str, dict[str, Any]] = copy.deepcopy(raw_agents)
         self._knowledge: dict[str, str] = dict(knowledge or {})
         self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
+
+        defaults = _parse_declared_model_settings("The 'defaults' block", model_defaults or {})
+        # Resolved once, here, so an invalid value fails the load that declared it
+        # rather than the first get() — or the first run — that reads it.
+        self._declared_model_settings: dict[str, DeclaredModelSettings] = {
+            name: _resolve_declared_model_settings(name, raw, defaults)
+            for name, raw in self._raw_agents.items()
+        }
 
     def get(
         self,
@@ -329,7 +409,9 @@ class AgentCatalog:
         Groups are expanded and conditional tools are evaluated against
         *config*.  If *config* is ``None``, conditional tools are skipped.
         Knowledge scopes listed in the agent's ``knowledge`` key are
-        concatenated into ``knowledge_text``.
+        concatenated into ``knowledge_text``. ``effort``, ``verbosity`` and
+        ``reasoning_summary`` are the effective values: the agent's own key, or
+        the ``defaults:`` block's when it declares none.
 
         The returned entry owns everything it carries: editing it — including a
         value nested inside ``tool_rules`` or a capability's ``config`` — cannot
@@ -350,6 +432,7 @@ class AgentCatalog:
         trim_cfg = _parse_optional_block(raw, "tool_output_trim", ToolOutputTrimConfig)
 
         capabilities = _parse_capabilities(name, raw.get("capabilities", []))
+        declared = self._declared_model_settings[name]
 
         return AgentYamlEntry(
             model=raw["model"],
@@ -366,7 +449,9 @@ class AgentCatalog:
             tool_output_trim=trim_cfg,
             capabilities=capabilities,
             tool_rules=raw.get("tool_rules", {}),
-            effort=raw.get("effort"),
+            effort=declared.effort,
+            verbosity=declared.verbosity,
+            reasoning_summary=declared.reasoning_summary,
         )
 
     def is_enabled(
@@ -505,6 +590,10 @@ def load_agent_catalog(
 
     Returns:
         AgentCatalog with all agent entries and pre-loaded knowledge.
+
+    Raises:
+        ValueError: When the ``defaults:`` block or an agent declares an invalid
+            ``effort``, ``verbosity`` or ``reasoning_summary``.
     """
     try:
         import yaml
@@ -533,4 +622,5 @@ def load_agent_catalog(
         raw_agents=data.get("agents", {}),
         knowledge=knowledge,
         raw_mcp_servers=data.get("mcp_servers", {}),
+        model_defaults=data.get("defaults"),
     )

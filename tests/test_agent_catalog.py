@@ -1346,3 +1346,111 @@ class TestToolOutputTrim:
         assert trim.max_output_chars == 4000
         assert trim.preview_chars == 500
         assert trim.trimmable_tools == ["web_search"]
+
+
+# ---------------------------------------------------------------------------
+# effort / verbosity / reasoning_summary keys and the defaults: block
+# ---------------------------------------------------------------------------
+
+
+class TestDeclaredModelSettings:
+    ENTRY = {"model": "fast", "description": "Extracts entities"}
+
+    def _catalog(self, entry: dict, defaults: dict | None = None) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={}, raw_agents={"extractor": entry}, model_defaults=defaults
+        )
+
+    def test_nothing_declared_leaves_every_key_unset(self) -> None:
+        entry = self._catalog(dict(self.ENTRY)).get("extractor")
+
+        assert (entry.effort, entry.verbosity, entry.reasoning_summary) == (None, None, None)
+
+    def test_parses_the_agents_own_keys(self) -> None:
+        entry = self._catalog(
+            {**self.ENTRY, "effort": "medium", "verbosity": "low", "reasoning_summary": "auto"}
+        ).get("extractor")
+
+        assert (entry.effort, entry.verbosity, entry.reasoning_summary) == (
+            "medium",
+            "low",
+            "auto",
+        )
+
+    def test_an_agent_declaring_nothing_inherits_the_defaults(self) -> None:
+        entry = self._catalog(
+            dict(self.ENTRY),
+            defaults={"effort": "low", "verbosity": "low", "reasoning_summary": "auto"},
+        ).get("extractor")
+
+        assert (entry.effort, entry.verbosity, entry.reasoning_summary) == ("low", "low", "auto")
+
+    def test_the_agents_own_key_wins_over_the_default(self) -> None:
+        entry = self._catalog(
+            {**self.ENTRY, "effort": "medium"},
+            defaults={"effort": "low", "verbosity": "low"},
+        ).get("extractor")
+
+        assert entry.effort == "medium"
+        assert entry.verbosity == "low"
+
+    def test_a_null_key_falls_back_to_the_default(self) -> None:
+        entry = self._catalog({**self.ENTRY, "effort": None}, defaults={"effort": "low"}).get(
+            "extractor"
+        )
+
+        assert entry.effort == "low"
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [("effort", "hihg"), ("verbosity", "chatty"), ("reasoning_summary", "always")],
+    )
+    def test_an_invalid_value_fails_the_load_naming_agent_and_key(
+        self, key: str, value: str
+    ) -> None:
+        with pytest.raises(ValueError, match=rf"Agent 'extractor'.*'{key}'.*{value!r}"):
+            self._catalog({**self.ENTRY, key: value})
+
+    def test_an_invalid_default_fails_the_load_naming_the_block(self) -> None:
+        with pytest.raises(ValueError, match=r"'defaults' block.*'effort'"):
+            self._catalog(dict(self.ENTRY), defaults={"effort": "hihg"})
+
+    def test_an_unknown_key_in_the_defaults_block_fails_the_load(self) -> None:
+        with pytest.raises(ValueError, match=r"'defaults' block.*'effrot'"):
+            self._catalog(dict(self.ENTRY), defaults={"effrot": "low"})
+
+    def test_loads_the_defaults_block_from_yaml(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                defaults:
+                  effort: low
+                  verbosity: low
+                  reasoning_summary: auto
+
+                agents:
+                  extraction_agent_deep:
+                    model: fast
+                    description: Extracts thoroughly
+                    effort: medium
+                  extraction_agent_quick:
+                    model: fast
+                    description: Extracts quickly
+            """))
+        catalog = load_agent_catalog(path)
+
+        deep = catalog.get("extraction_agent_deep")
+        quick = catalog.get("extraction_agent_quick")
+        assert (deep.effort, deep.verbosity, deep.reasoning_summary) == ("medium", "low", "auto")
+        assert (quick.effort, quick.verbosity, quick.reasoning_summary) == ("low", "low", "auto")
+
+    def test_an_invalid_value_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  extractor:
+                    model: fast
+                    description: Extracts
+                    effort: hihg
+            """))
+        with pytest.raises(ValueError, match=r"Agent 'extractor'.*'effort'"):
+            load_agent_catalog(path)
