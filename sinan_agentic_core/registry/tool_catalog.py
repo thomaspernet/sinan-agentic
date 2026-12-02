@@ -79,7 +79,7 @@ class ToolYamlEntry(BaseModel):
     mcp: ToolMCPConfig | None = None
 
 
-class _DeclaredTools(RootModel[dict[str, Any]]):
+class _DeclaredToolEntries(RootModel[dict[str, Any]]):
     """The top-level ``tools:`` block: each tool's name and the entry it declares.
 
     Its values are left unchecked: :class:`ToolCatalog` validates each entry as
@@ -132,7 +132,7 @@ class ToolCatalog:
                 offending key.
         """
         declared = validate_declared(
-            _DeclaredTools, "The 'tools' block", {} if raw_tools is None else raw_tools
+            _DeclaredToolEntries, "The 'tools' block", {} if raw_tools is None else raw_tools
         ).root
         self._entries: dict[str, ToolYamlEntry] = {
             name: validate_declared(ToolYamlEntry, f"Tool '{name}'", raw)
