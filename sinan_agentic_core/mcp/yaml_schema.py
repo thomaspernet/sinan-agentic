@@ -63,9 +63,9 @@ class MCPToolConfig(BaseModel):
 class MCPResourceConfig(BaseModel):
     """MCP resource definition from agents.yaml ``mcp_servers`` section."""
 
-    # ``AgentCatalog.get_mcp_server()`` builds this straight from each entry in
-    # the ``resources:`` list, so an unknown key is a typo — a mistyped
-    # ``description`` would register the resource with an empty one.
+    # ``AgentCatalog`` builds this straight from each entry in the ``resources:``
+    # list, so an unknown key is a typo — a mistyped ``description`` would
+    # register the resource with an empty one.
     model_config = ConfigDict(extra="forbid")
 
     uri: str
@@ -90,10 +90,11 @@ class MCPServerConfig(BaseModel):
     Tools are plain string lists (groups already expanded, conditions evaluated).
     """
 
-    # ``AgentCatalog.get_mcp_server()`` forwards the whole raw server block here
-    # so this model is the gate it passes through — an unknown key is a typo
-    # (``write-tools`` for ``write_tools`` silently exposes nothing), and
-    # ``name`` is supplied from the mapping key rather than declared in the block.
+    # ``AgentCatalog`` forwards the whole raw server block here, at load and again
+    # in ``get_mcp_server()``, so this model is the gate it passes through — an
+    # unknown key is a typo (``write-tools`` for ``write_tools`` silently exposes
+    # nothing), and ``name`` is supplied from the mapping key rather than
+    # declared in the block.
     model_config = ConfigDict(extra="forbid")
 
     name: str
