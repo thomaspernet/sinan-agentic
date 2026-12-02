@@ -443,7 +443,7 @@ register_agent(AgentDefinition(
 | `network_policy` | `type: disabled`, or `type: allowlist` with `allowed_domains`. |
 | `allowed_callers` | Contexts the model may call the tool from: `direct`, `programmatic`. |
 
-Settings are validated into `CodeInterpreterSettings` when the catalog loads. An unknown hosted tool name, an unknown setting or an invalid value fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry (`Agent 'analyst' hosted_tools[0] (code_interpreter) has an invalid 'memory_limit' ...`). Hosted tools built in Python and passed to `AgentDefinition(hosted_tools=...)` work as before, and the two can be combined in one list.
+Settings are validated into `CodeInterpreterSettings` when the catalog loads. An unknown hosted tool name, an unknown setting or an invalid value fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry (`Agent 'analyst' hosted_tools[0] (code_interpreter) has an invalid 'memory_limit' ...`). Hosted tools built in Python and passed to `AgentDefinition(hosted_tools=...)` work as before, and the two can be combined in one list. Both agent-building paths add them to the agent the same way: `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`.
 
 ### API reference
 

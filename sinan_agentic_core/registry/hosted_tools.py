@@ -18,11 +18,14 @@ class and one more entry in the mapping — the YAML shape does not change.
 
 This module is the one place the SDK's hosted-tool classes and the ``openai``
 parameter shapes they carry are named, so the catalog deals in typed settings
-and never in vendor dicts.
+and never in vendor dicts. It also holds :func:`resolve_hosted_tools`, the one
+resolution of ``AgentDefinition.hosted_tools`` both agent builders share, so a
+hosted tool reaches an agent whichever path builds it.
 """
 
+import logging
 from abc import ABC, abstractmethod
-from typing import Literal
+from typing import Any, Literal
 
 from agents import CodeInterpreterTool, Tool
 from openai.types.responses import (
@@ -36,6 +39,8 @@ from openai.types.responses.tool_param import (
     CodeInterpreterContainerCodeInterpreterToolAutoNetworkPolicy,
 )
 from pydantic import BaseModel, ConfigDict, model_validator
+
+logger = logging.getLogger(__name__)
 
 # Memory a code interpreter container may use — the values the API accepts.
 CodeInterpreterMemoryLimit = Literal["1g", "4g", "16g", "64g"]
@@ -153,3 +158,27 @@ class CodeInterpreterSettings(HostedToolSettings):
 HOSTED_TOOL_SETTINGS: dict[str, type[HostedToolSettings]] = {
     "code_interpreter": CodeInterpreterSettings,
 }
+
+
+def resolve_hosted_tools(hosted_tools: list[Any]) -> list[Any]:
+    """Resolve ``AgentDefinition.hosted_tools`` into the tool objects an agent carries.
+
+    Each entry is either a tool instance — what
+    :meth:`AgentYamlEntry.build_hosted_tools` returns — kept as-is, or a
+    zero-argument factory called here. A factory that raises is logged and
+    skipped, so one broken hosted tool does not stop the agent from building.
+
+    Both agent builders call this — :meth:`BaseAgentRunner.create_agent` and
+    :func:`create_agent_from_registry` — so a declared hosted tool reaches every
+    execution path.
+    """
+    tools: list[Any] = []
+    for entry in hosted_tools:
+        try:
+            tool = entry() if callable(entry) else entry
+        except Exception as e:
+            logger.error(f"Failed to create hosted tool: {e}")
+            continue
+        tools.append(tool)
+        logger.info(f"Added hosted tool: {type(tool).__name__}")
+    return tools

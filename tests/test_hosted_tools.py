@@ -1,5 +1,7 @@
 """Tests for the hosted-tool settings ``agents.yaml`` declares and the SDK tools they build."""
 
+from unittest.mock import Mock
+
 import pytest
 from agents import CodeInterpreterTool
 from pydantic import ValidationError
@@ -8,6 +10,7 @@ from sinan_agentic_core.registry.hosted_tools import (
     HOSTED_TOOL_SETTINGS,
     CodeInterpreterNetworkPolicy,
     CodeInterpreterSettings,
+    resolve_hosted_tools,
 )
 
 
@@ -104,3 +107,28 @@ class TestCodeInterpreterSettingsValidation:
 def test_code_interpreter_is_declarable_by_the_sdk_tools_name() -> None:
     assert HOSTED_TOOL_SETTINGS["code_interpreter"] is CodeInterpreterSettings
     assert CodeInterpreterSettings().build().name == "code_interpreter"
+
+
+class TestResolveHostedTools:
+    def test_a_factory_is_called(self) -> None:
+        tool = Mock()
+
+        assert resolve_hosted_tools([lambda: tool]) == [tool]
+
+    def test_an_instance_is_kept_as_is(self) -> None:
+        tool = CodeInterpreterSettings().build()
+
+        (resolved,) = resolve_hosted_tools([tool])
+
+        assert resolved is tool
+
+    def test_a_failing_factory_is_skipped(self) -> None:
+        def broken() -> None:
+            raise RuntimeError("broken")
+
+        tool = Mock()
+
+        assert resolve_hosted_tools([broken, lambda: tool]) == [tool]
+
+    def test_empty_list(self) -> None:
+        assert resolve_hosted_tools([]) == []

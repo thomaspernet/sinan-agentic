@@ -333,40 +333,6 @@ class TestCreateAgent:
 
 
 # ------------------------------------------------------------------ #
-# _build_hosted_tools
-# ------------------------------------------------------------------ #
-
-
-class TestBuildHostedTools:
-    def test_callable_factory(self, runner):
-        mock_tool = Mock()
-        tools = runner._build_hosted_tools([lambda: mock_tool])
-        assert len(tools) == 1
-        assert tools[0] is mock_tool
-
-    def test_direct_instance(self, runner):
-        # A non-callable instance should be passed through directly
-        # Actually, str IS callable. Use an object that isn't callable.
-        class NonCallable:
-            pass
-
-        obj = NonCallable()
-        tools = runner._build_hosted_tools([obj])
-        assert len(tools) == 1
-        assert tools[0] is obj
-
-    def test_factory_error_handled(self, runner):
-        def bad_factory():
-            raise RuntimeError("broken")
-
-        tools = runner._build_hosted_tools([bad_factory])
-        assert len(tools) == 0
-
-    def test_empty_list(self, runner):
-        assert runner._build_hosted_tools([]) == []
-
-
-# ------------------------------------------------------------------ #
 # _build_tools / _build_handoffs registry lookups
 # ------------------------------------------------------------------ #
 

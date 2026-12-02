@@ -36,6 +36,7 @@ from ..registry.guardrail_registry import (
     ResolvedGuardrails,
     attach_tool_input_guardrails,
 )
+from ..registry.hosted_tools import resolve_hosted_tools
 from ..session import AgentSession, ConversationHistory
 from ..utils.turn_budget_context import set_turn_budget
 from .capabilities import Capability
@@ -204,8 +205,7 @@ class BaseAgentRunner:
 
         instructions = await self._build_instructions(agent_def, ctx_wrapper)
         agent_tools = await self._build_tools(agent_def.tools, context, prompt_cache_key)
-        hosted = self._build_hosted_tools(agent_def.hosted_tools)
-        agent_tools.extend(hosted)
+        agent_tools.extend(resolve_hosted_tools(agent_def.hosted_tools))
         for cap in capabilities or agent_def.capabilities:
             agent_tools.extend(cap.tools())
         agent_guardrails = self.guardrail_registry.resolve(agent_def.guardrails)
@@ -996,35 +996,6 @@ class BaseAgentRunner:
             agent_tools.append(tool_agent.as_tool(**as_tool_kwargs))
 
         return agent_tools
-
-    def _build_hosted_tools(self, hosted_tools: list[Any]) -> list[Any]:
-        """Build hosted tools list (e.g., WebSearchTool, FileSearchTool).
-
-        Hosted tools are OpenAI SDK tools that run on LLM servers alongside
-        the AI models. Each entry can be a callable (factory) or a direct
-        tool instance.
-
-        Args:
-            hosted_tools: List of callables or tool instances
-
-        Returns:
-            List of hosted tool instances
-        """
-        tools: list[Any] = []
-
-        for tool_factory in hosted_tools:
-            try:
-                if callable(tool_factory):
-                    tool = tool_factory()
-                    tools.append(tool)
-                    logger.info(f"Added hosted tool: {type(tool).__name__}")
-                else:
-                    tools.append(tool_factory)
-                    logger.info(f"Added hosted tool: {type(tool_factory).__name__}")
-            except Exception as e:
-                logger.error(f"Failed to create hosted tool: {e}")
-
-        return tools
 
     def _build_run_config(
         self,
