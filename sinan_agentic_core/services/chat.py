@@ -62,6 +62,7 @@ from typing import Any
 from agents import Agent, ItemHelpers, Runner
 from openai.types.responses import ResponseTextDeltaEvent
 
+from ..core.code_interpreter import request_code_interpreter_outputs
 from ..core.model_settings import (
     ReasoningEffort,
     Verbosity,
@@ -78,6 +79,7 @@ from ..core.reasoning import (
 from ..core.run_config import build_run_config
 from ..core.run_errors import run_error_payload
 from ..core.stream_preview import tool_output_preview
+from ..core.tool_call_events import tool_call_name, tool_call_stream_events
 from ..core.usage import aggregate_usage
 from ..registry.agent_factory import create_agent_from_registry
 from ..session import AgentSession
@@ -96,10 +98,10 @@ def _resolve_agent(
 ) -> Agent:
     """Return a ready-to-run Agent, either pre-built or from the registry.
 
-    A prompt cache key and the turn's effort and verbosity are applied after the
-    agent is resolved, so they reach a pre-built agent and a registry-resolved
-    one on the same terms. The caller's own agent is never mutated — they land
-    on a clone.
+    A prompt cache key, the turn's effort and verbosity, and the request for a
+    code interpreter's outputs are applied after the agent is resolved, so they
+    reach a pre-built agent and a registry-resolved one on the same terms. The
+    caller's own agent is never mutated — they land on a clone.
 
     Args:
         agent: Pre-built Agent instance (takes priority).
@@ -122,12 +124,11 @@ def _resolve_agent(
     else:
         raise ValueError("Provide either 'agent' (pre-built) or 'agent_name' (registry lookup)")
 
-    if prompt_cache_key is None and effort is None and verbosity is None:
-        return resolved
-    model_settings = apply_run_model_settings(
-        resolved.model_settings, effort=effort, verbosity=verbosity
-    )
+    model_settings = request_code_interpreter_outputs(resolved.model_settings, resolved.tools)
+    model_settings = apply_run_model_settings(model_settings, effort=effort, verbosity=verbosity)
     model_settings = apply_prompt_cache_key(model_settings, prompt_cache_key)
+    if model_settings is resolved.model_settings:
+        return resolved
     return resolved.clone(model_settings=model_settings)
 
 
@@ -391,6 +392,8 @@ async def chat_streamed(
             {"event": "reasoning",       "data": {"summary": ["...", "..."]}}
             {"event": "tool_call",       "data": {"tool": "...", "message": "..."}}
             {"event": "tool_output",     "data": {"output": "..."}}
+            {"event": "code_interpreter_image",
+             "data": {"url": "...", "call_id": "...", "container_id": "..."}}
             {"event": "message_output",  "data": {"text": "..."}}
             {"event": "agent_updated",   "data": {"agent": "..."}}
             {"event": "answer",          "data": {"response": "...", "tools_called": [...]}}
@@ -405,6 +408,17 @@ async def chat_streamed(
         payload is a fixed record of this run — the same guarantee
         ``chat_with_hooks()`` gives.  Only the container is copied; the entries
         are plain tool names.
+
+        A code interpreter step is reported under the tool name
+        ``code_interpreter``, in its ``tool_call`` event and in ``answer``'s
+        ``tools_called``. Its ``tool_call`` event also carries ``code`` — what
+        the model ran, ``None`` when the provider sent none — and the
+        ``call_id`` and ``container_id`` of the call. What the call produced
+        follows it in order: each text log as a ``tool_output`` event, and each
+        image as a ``code_interpreter_image`` event carrying the image's
+        ``url`` and the ``call_id`` and ``container_id`` of the call that drew
+        it. Fetching the image and placing it in the reply is the consuming
+        app's choice.
 
         The reasoning events carry what the model says about its own thinking.
         They appear only when the agent asked for it — a reasoning model
@@ -458,16 +472,9 @@ async def chat_streamed(
                 item = event.item
 
                 if item.type == "tool_call_item":
-                    raw = getattr(item, "raw_item", None)
-                    name = getattr(item, "name", None) or getattr(raw, "name", None) or "unknown"
-                    tools_called.append(name)
-                    yield {
-                        "event": "tool_call",
-                        "data": {
-                            "tool": name,
-                            "message": f"Calling {name.replace('_', ' ')}...",
-                        },
-                    }
+                    tools_called.append(tool_call_name(item))
+                    for tool_event in tool_call_stream_events(item):
+                        yield tool_event
                 elif item.type == "tool_call_output_item":
                     yield {
                         "event": "tool_output",

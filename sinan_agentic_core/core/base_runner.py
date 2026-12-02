@@ -40,6 +40,7 @@ from ..registry.hosted_tools import resolve_hosted_tools
 from ..session import AgentSession, ConversationHistory
 from ..utils.turn_budget_context import set_turn_budget
 from .capabilities import Capability
+from .code_interpreter import request_code_interpreter_outputs
 from .errors import structured_tool_error
 from .model_retry import build_model_retry_settings
 from .model_settings import (
@@ -64,6 +65,7 @@ from .reasoning import (
 from .run_config import build_model_input_filter, tool_input_pre_approval
 from .run_errors import FALLBACK_RECOVERABLE_KINDS, classify_run_error
 from .stream_preview import tool_output_preview
+from .tool_call_events import tool_call_name, tool_call_stream_events
 from .tool_error_recovery import ToolErrorRecovery, build_tool_error_recovery
 from .turn_budget import TurnBudget
 from .turn_budget_tool import request_extension_tool
@@ -178,7 +180,9 @@ class BaseAgentRunner:
         agent declares (``effort``, ``verbosity``, ``reasoning_summary``,
         ``model_retry``, ``model_timeout``), then what the application supplies
         (``model_settings_fn`` or *model_settings_override*) field by field, then
-        this call's own *effort* and *verbosity*.
+        this call's own *effort* and *verbosity*. An agent carrying a code
+        interpreter also asks for the call's outputs, so its logs and images
+        reach the stream.
 
         Args:
             agent_name: Name of registered agent to create
@@ -233,6 +237,7 @@ class BaseAgentRunner:
             model_settings, effort=effort, verbosity=verbosity
         )
         model_settings = apply_prompt_cache_key(model_settings, prompt_cache_key)
+        model_settings = request_code_interpreter_outputs(model_settings, agent_tools)
 
         effective_model = model_override or agent_def.model
 
@@ -679,6 +684,8 @@ class BaseAgentRunner:
             {"event": "reasoning",          "data": {"summary": ["...", "..."]}}
             {"event": "tool_call",          "data": {"tool": "...", "message": "..."}}
             {"event": "tool_output",        "data": {"output": "..."}}
+            {"event": "code_interpreter_image",
+             "data": {"url": "...", "call_id": "...", "container_id": "..."}}
             {"event": "message_output",     "data": {"text": "..."}}
             {"event": "agent_updated",      "data": {"agent": "..."}}
             {"event": "answer",             "data": {...}}
@@ -693,6 +700,17 @@ class BaseAgentRunner:
         begins. The terminal ``reasoning`` event repeats every finished part —
         the same guarantee ``answer`` gives for the response text, so a consumer
         that dropped a fragment still ends up with exactly what was said.
+
+        A code interpreter step is reported under the tool name
+        ``code_interpreter``, in its ``tool_call`` event and in ``answer``'s
+        ``tools_called``. Its ``tool_call`` event also carries ``code`` — what
+        the model ran, ``None`` when the provider sent none — and the
+        ``call_id`` and ``container_id`` of the call. What the call produced
+        follows it in order: each text log as a ``tool_output`` event, and each
+        image as a ``code_interpreter_image`` event carrying the image's
+        ``url`` and the ``call_id`` and ``container_id`` of the call that drew
+        it. Fetching the image and placing it in the reply is the consuming
+        app's choice.
 
         The ``answer`` event owns its ``usage`` payload: it is a deep copy of the
         record kept as ``self.last_usage``, so editing it does not rewrite the
@@ -758,19 +776,10 @@ class BaseAgentRunner:
             elif event.type == "run_item_stream_event":
                 item = event.item
                 if item.type == "tool_call_item":
-                    raw = getattr(item, "raw_item", None)
-                    name = getattr(item, "name", None) or getattr(raw, "name", None) or "unknown"
-                    tools_called.append(name)
+                    tools_called.append(tool_call_name(item))
                     if on_event:
-                        on_event(
-                            {
-                                "event": "tool_call",
-                                "data": {
-                                    "tool": name,
-                                    "message": f"Calling {name.replace('_', ' ')}...",
-                                },
-                            }
-                        )
+                        for tool_event in tool_call_stream_events(item):
+                            on_event(tool_event)
                 elif item.type == "tool_call_output_item":
                     if on_event:
                         on_event(
