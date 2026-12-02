@@ -27,6 +27,7 @@ from sinan_agentic_core.registry.agent_catalog import (
     AgentCatalog,
     AgentYamlEntry,
     CapabilityRef,
+    _check_capabilities_registered,
     _check_condition,
     _load_knowledge_dir,
     _parse_capabilities,
@@ -763,6 +764,85 @@ class TestDeclaredKnowledgeIsValidatedAtLoad:
             load_agent_catalog(path)
 
 
+class TestDeclaredToolGroupsAreValidatedAtLoad:
+    """Each group is a list of tool names, checked at load and named as the group's entry."""
+
+    @staticmethod
+    def _catalog(tool_groups: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups=tool_groups,
+            raw_agents={
+                "researcher": {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "tools": [{"group": "nav"}],
+                },
+            },
+        )
+
+    def test_a_group_declared_as_a_string_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'tool_groups' block has an invalid 'nav': "
+            r"Input should be a valid list \(got 'search'\)",
+        ) as excinfo:
+            self._catalog({"nav": "search"})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_tool_in_a_group_that_is_not_a_name_fails_at_load(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'tool_groups' block has an invalid 'nav.1': "
+            r"Input should be a valid string \(got 5\)",
+        ) as excinfo:
+            self._catalog({"nav": ["discover", 5]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_block_that_is_not_a_mapping_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'tool_groups' block is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            self._catalog(["discover"])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_valid_group_expands_on_get(self) -> None:
+        catalog = self._catalog({"nav": ["discover", "search"]})
+
+        assert catalog.get("researcher").tools == ["discover", "search"]
+
+    def test_a_null_block_declares_no_group(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                tool_groups:
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    tools: [discover]
+            """))
+
+        assert load_agent_catalog(path).get("researcher").tools == ["discover"]
+
+    def test_a_bad_group_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                tool_groups:
+                  nav: search
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    tools:
+                      - group: nav
+            """))
+        with pytest.raises(ValueError, match=r"The 'tool_groups' block has an invalid 'nav'"):
+            load_agent_catalog(path)
+
+
 # ---------------------------------------------------------------------------
 # load_agent_catalog with knowledge_dir
 # ---------------------------------------------------------------------------
@@ -970,59 +1050,164 @@ def spy_capability_registered():
 
 
 class TestParseCapabilities:
-    def test_empty_returns_empty(self) -> None:
-        assert _parse_capabilities("a", []) == []
-        assert _parse_capabilities("a", None) == []
+    def test_an_empty_null_or_missing_list_declares_none(self) -> None:
+        assert _parse_capabilities("a", {"capabilities": []}) == []
+        assert _parse_capabilities("a", {"capabilities": None}) == []
+        assert _parse_capabilities("a", {}) == []
 
     def test_string_form(self) -> None:
-        refs = _parse_capabilities("a", ["turn_budget"])
+        refs = _parse_capabilities("a", {"capabilities": ["turn_budget"]})
         assert refs == [CapabilityRef(name="turn_budget", config={})]
 
     def test_dict_form_with_config(self) -> None:
         refs = _parse_capabilities(
             "a",
-            [{"name": "turn_budget", "config": {"default_turns": 5}}],
+            {"capabilities": [{"name": "turn_budget", "config": {"default_turns": 5}}]},
         )
         assert refs == [CapabilityRef(name="turn_budget", config={"default_turns": 5})]
 
     def test_dict_form_without_config(self) -> None:
-        refs = _parse_capabilities("a", [{"name": "error_recovery"}])
+        refs = _parse_capabilities("a", {"capabilities": [{"name": "error_recovery"}]})
         assert refs == [CapabilityRef(name="error_recovery", config={})]
 
     def test_dict_form_with_null_config(self) -> None:
-        # YAML may parse a missing value as None — must normalize to {}.
-        refs = _parse_capabilities("a", [{"name": "turn_budget", "config": None}])
+        # YAML parses a key with no value as None — it declares an empty config.
+        refs = _parse_capabilities("a", {"capabilities": [{"name": "turn_budget", "config": None}]})
         assert refs == [CapabilityRef(name="turn_budget", config={})]
 
-    def test_unknown_name_raises(self) -> None:
-        with pytest.raises(CapabilityNotFoundError, match="unknown capability"):
-            _parse_capabilities("a", ["does_not_exist"])
+    def test_an_unknown_name_is_not_checked_here(self) -> None:
+        refs = _parse_capabilities("a", {"capabilities": ["does_not_exist"]})
+        assert refs == [CapabilityRef(name="does_not_exist")]
 
-    def test_missing_name_key_raises(self) -> None:
-        with pytest.raises(ValueError, match="missing the required 'name'"):
-            _parse_capabilities("a", [{"config": {}}])
-
-    def test_invalid_item_type_raises(self) -> None:
-        with pytest.raises(TypeError, match="must be a string or mapping"):
-            _parse_capabilities("a", [123])
-
-    def test_non_list_raises(self) -> None:
-        with pytest.raises(TypeError, match="expected a list"):
-            _parse_capabilities("a", {"name": "turn_budget"})
-
-    def test_config_that_is_not_a_mapping_names_the_agent_and_entry(self) -> None:
+    def test_a_list_that_is_not_a_list_names_the_agent_and_key(self) -> None:
         with pytest.raises(
-            ValueError, match=r"Agent 'a' capabilities\[1\] has an invalid 'config'"
+            ValueError,
+            match=r"Agent 'a' has an invalid 'capabilities': "
+            r"Input should be a valid list \(got 'turn_budget'\)",
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": "turn_budget"})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_an_entry_that_is_neither_a_name_nor_a_mapping_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.1': .* \(got 5\)"
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": ["turn_budget", 5]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_mapping_without_a_name_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.0.name': Field required"
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": [{"config": {}}]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_config_that_is_not_a_mapping_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.1.config'"
         ) as excinfo:
             _parse_capabilities(
-                "a", ["error_recovery", {"name": "turn_budget", "config": ["not", "a", "map"]}]
+                "a",
+                {
+                    "capabilities": [
+                        "error_recovery",
+                        {"name": "turn_budget", "config": ["not", "a", "map"]},
+                    ]
+                },
             )
 
         assert isinstance(excinfo.value.__cause__, ValidationError)
 
-    def test_name_that_is_not_a_string_names_the_agent_and_entry(self) -> None:
-        with pytest.raises(ValueError, match=r"Agent 'a' capabilities\[0\] has an invalid 'name'"):
-            _parse_capabilities("a", [{"name": 5}])
+    def test_a_name_that_is_not_a_string_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.0.name'"
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": [{"name": 5}]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_misspelt_key_on_a_mapping_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.0.conifg'"
+        ) as excinfo:
+            _parse_capabilities(
+                "a", {"capabilities": [{"name": "turn_budget", "conifg": {"default_turns": 5}}]}
+            )
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+
+class TestCheckCapabilitiesRegistered:
+    def test_registered_names_pass(self) -> None:
+        _check_capabilities_registered("a", [CapabilityRef(name="turn_budget")])
+
+    def test_an_unknown_name_names_the_agent_and_capability(self) -> None:
+        with pytest.raises(
+            CapabilityNotFoundError,
+            match=r"Agent 'a' references unknown capability 'does_not_exist'",
+        ):
+            _check_capabilities_registered("a", [CapabilityRef(name="does_not_exist")])
+
+
+class TestDeclaredCapabilitiesAreValidatedAtLoad:
+    """The list's shape is checked at load; whether each name is registered, on get()."""
+
+    @staticmethod
+    def _catalog(capabilities: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups=None,
+            raw_agents={
+                "researcher": {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "capabilities": capabilities,
+                },
+            },
+        )
+
+    def test_a_list_that_is_not_a_list_fails_at_load(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'researcher' has an invalid 'capabilities'"
+        ) as excinfo:
+            self._catalog("turn_budget")
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_an_entry_that_is_not_a_name_fails_at_load(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'researcher' has an invalid 'capabilities.0'"
+        ) as excinfo:
+            self._catalog([5])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_capability_registered_after_load_resolves_on_get(self) -> None:
+        name = "_test_late_capability"
+        catalog = self._catalog([name])
+
+        @register_capability(name)
+        def factory(config: dict[str, Any]) -> Capability:
+            return _SpyCapability(**config)
+
+        try:
+            assert catalog.get("researcher").capabilities == [CapabilityRef(name=name)]
+        finally:
+            get_capability_registry()._factories.pop(name, None)
+
+    def test_a_bad_entry_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    capabilities: [5]
+            """))
+        with pytest.raises(ValueError, match=r"Agent 'researcher' has an invalid 'capabilities.0'"):
+            load_agent_catalog(path)
 
 
 class TestCatalogParsesCapabilitiesBlock:
@@ -1850,13 +2035,15 @@ class TestHostedTools:
 
         assert catalog.get("analyst").hosted_tools == [CodeInterpreterSettings()]
 
-    def test_an_unknown_hosted_tool_fails_the_load_naming_agent_and_entry(self) -> None:
+    def test_an_unknown_hosted_tool_fails_the_load_naming_agent_and_position(self) -> None:
         with pytest.raises(
             ValueError,
-            match=r"Agent 'analyst' hosted_tools\[1\] names unknown hosted tool 'code_interpeter'"
-            r".*Available: code_interpreter",
-        ):
+            match=r"Agent 'analyst' has an invalid 'hosted_tools.1.name': "
+            r".*unknown hosted tool; available: code_interpreter \(got 'code_interpeter'\)",
+        ) as excinfo:
             self._catalog(["code_interpreter", "code_interpeter"])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     @pytest.mark.parametrize(
         ("config", "message"),
@@ -1871,38 +2058,55 @@ class TestHostedTools:
                 {"container_id": "cntr_123", "memory_limit": "4g"},
                 r"is invalid: .*cannot be combined with container_id",
             ),
-            ("4g", r"is invalid: .*dictionary"),
         ],
     )
     def test_invalid_settings_fail_the_load_naming_agent_and_entry(
         self, config: Any, message: str
     ) -> None:
         with pytest.raises(
-            ValueError, match=rf"Agent 'analyst' hosted_tools\[0\] \(code_interpreter\) {message}"
-        ):
+            ValueError, match=rf"Agent 'analyst' hosted_tools.0 \(code_interpreter\) {message}"
+        ) as excinfo:
             self._catalog([{"name": "code_interpreter", "config": config}])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     @pytest.mark.parametrize(
         ("hosted_tools", "message"),
         [
-            ("code_interpreter", r"Agent 'analyst' has invalid 'hosted_tools'.*got str"),
-            ([{"config": {}}], r"hosted_tools\[0\] is missing the required 'name' key"),
+            (
+                "code_interpreter",
+                r"Agent 'analyst' has an invalid 'hosted_tools': "
+                r"Input should be a valid list \(got 'code_interpreter'\)",
+            ),
+            ([5], r"Agent 'analyst' has an invalid 'hosted_tools.0': .* \(got 5\)"),
+            (
+                ["code_interpreter", {"config": {}}],
+                r"Agent 'analyst' has an invalid 'hosted_tools.1.name': Field required",
+            ),
             (
                 [{"name": "code_interpreter", "settings": {}}],
-                r"hosted_tools\[0\] has unknown keys \['settings'\]",
+                r"Agent 'analyst' has an invalid 'hosted_tools.0.settings': "
+                r"Extra inputs are not permitted",
             ),
-            ([42], r"hosted_tools\[0\] must be a hosted tool name or mapping, got int"),
             (
                 [{"name": ["code_interpreter"]}],
-                r"hosted_tools\[0\] has a 'name' that is not a string",
+                r"Agent 'analyst' has an invalid 'hosted_tools.0.name': "
+                r"Input should be a valid string",
+            ),
+            (
+                [{"name": "code_interpreter", "config": "4g"}],
+                r"Agent 'analyst' has an invalid 'hosted_tools.0.config': "
+                r"Input should be a valid dictionary",
             ),
         ],
     )
-    def test_a_malformed_list_fails_the_load_naming_agent_and_entry(
+    def test_a_malformed_list_fails_the_load_naming_agent_and_position(
         self, hosted_tools: Any, message: str
     ) -> None:
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as excinfo:
             self._catalog(hosted_tools)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     def test_loads_from_yaml(self, tmp_path) -> None:
         path = tmp_path / "agents.yaml"
@@ -1940,5 +2144,7 @@ class TestHostedTools:
                     hosted_tools:
                       - web_crawler
             """))
-        with pytest.raises(ValueError, match=r"Agent 'analyst' hosted_tools\[0\].*'web_crawler'"):
+        with pytest.raises(
+            ValueError, match=r"Agent 'analyst' has an invalid 'hosted_tools.0.name'.*'web_crawler'"
+        ):
             load_agent_catalog(path)

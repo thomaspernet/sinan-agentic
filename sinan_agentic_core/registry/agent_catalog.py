@@ -4,7 +4,8 @@ Static agent config (model, description, tools, hosted tools) lives in YAML.
 Dynamic parts (instructions, output_dataclass) stay in Python.
 
 Features:
-  - tool_groups: reusable named tool sets, referenced via ``group: name``
+  - tool_groups: reusable named tool sets, referenced via ``group: name``.
+    Validated when the catalog loads: each group is a list of tool names.
   - Conditional tools: ``tool: name`` + ``when: dot.path`` (resolved against config)
   - Agent-level conditions: ``when: dot.path`` on the agent entry
   - Knowledge files: optional ``knowledge/`` directory with per-scope YAML files.
@@ -52,7 +53,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agents import Tool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 
 from ..core.capabilities import Capability
 from ..core.model_retry import ModelRetryConfig
@@ -78,7 +79,32 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-class CapabilityRef(BaseModel):
+class _NamedEntry(BaseModel):
+    """A declared list entry naming something, with an optional ``config`` mapping.
+
+    The shape the ``capabilities:`` and ``hosted_tools:`` lists share: a bare
+    name is an entry with no config, and a null ``config`` is an empty one.
+    Unknown keys are rejected, so a misspelt ``config`` fails the load instead
+    of being dropped.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    config: dict[str, Any] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_a_bare_name(cls, value: Any) -> Any:
+        return {"name": value} if isinstance(value, str) else value
+
+    @field_validator("config", mode="before")
+    @classmethod
+    def _null_config_is_empty(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+
+class CapabilityRef(_NamedEntry):
     """Reference to a registered capability with optional config.
 
     Parsed from the explicit ``capabilities:`` list in ``agents.yaml``::
@@ -87,10 +113,10 @@ class CapabilityRef(BaseModel):
           - name: turn_budget
             config: { default_turns: 10 }
           - name: my_custom_capability
-    """
+          - error_recovery
 
-    name: str
-    config: dict[str, Any] = {}
+    Its shape is :class:`_NamedEntry`'s.
+    """
 
 
 class DeclaredModelSettings(BaseModel):
@@ -218,6 +244,31 @@ def _check_condition(when: str | None, config: object | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
+class _DeclaredToolGroups(RootModel[dict[str, list[str]]]):
+    """The top-level ``tool_groups:`` block: each group's name and the tool names it holds.
+
+    A root model rather than one with fields, because its keys are the group
+    names the YAML declares: there is no fixed key set for ``extra="forbid"``
+    to guard.
+    """
+
+
+def _parse_tool_groups(raw: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    """Validate the ``tool_groups:`` block and return a copy the caller does not share.
+
+    A null block declares no group. Validation rebuilds every dict and list, so
+    a later edit to *raw* cannot reach the result.
+
+    Raises:
+        ValueError: When the block is not a mapping, a group is not a list
+            (``tool_groups: {nav: search}``), or an entry in a group is not a
+            name (``tool_groups: {nav: [discover, 5]}``). The message names the
+            block and the group and position (``nav.1``).
+    """
+    declared = {} if raw is None else raw
+    return validate_declared(_DeclaredToolGroups, "The 'tool_groups' block", declared).root
+
+
 def _resolve_tools(
     raw_tools: list[Any],
     tool_groups: dict[str, list[str]],
@@ -255,50 +306,50 @@ def _resolve_tools(
 # ---------------------------------------------------------------------------
 
 
-def _parse_capabilities(agent_name: str, raw: Any) -> list[CapabilityRef]:
-    """Parse the ``capabilities:`` list on an agent entry and validate names.
+class _DeclaredCapabilities(BaseModel):
+    """The ``capabilities:`` list on an agent entry: the capabilities it adds."""
 
-    Accepts the explicit list form documented on :class:`CapabilityRef`.
-    Each entry must be either a string (name only) or a mapping with a
-    ``name`` key and optional ``config`` mapping. Unknown capability names
-    raise :class:`CapabilityNotFoundError`.
+    model_config = ConfigDict(extra="forbid")
+
+    capabilities: list[CapabilityRef] = []
+
+
+def _parse_capabilities(agent_name: str, raw: dict[str, Any]) -> list[CapabilityRef]:
+    """Validate the ``capabilities:`` list on an agent entry and return its references.
+
+    Each entry is a name or a mapping with a ``name`` and an optional
+    ``config``, as documented on :class:`CapabilityRef`. A key the agent leaves
+    out, or sets to null, declares no capability. Whether a name is registered
+    is not checked here: a capability may be registered after the catalog
+    loads, so :func:`_check_capabilities_registered` runs on ``get()``.
 
     Raises:
-        ValueError: When a mapping entry is missing its ``name``, or its
-            ``name`` is not a string or its ``config`` not a mapping. The message
-            names the agent, the entry and the offending key.
+        ValueError: When ``capabilities`` is not a list, an entry is neither a
+            name nor a mapping (``capabilities: [5]``), or a mapping entry has
+            no ``name``, a ``name`` that is not a string, a ``config`` that is
+            not a mapping or a key :class:`CapabilityRef` does not define. The
+            message names the agent and the entry's position
+            (``capabilities.0``).
     """
-    if not raw:
-        return []
-    if not isinstance(raw, list):
-        raise TypeError(
-            f"Agent '{agent_name}' has invalid 'capabilities' — "
-            f"expected a list, got {type(raw).__name__}."
-        )
+    declared = {"capabilities": raw["capabilities"]} if raw.get("capabilities") is not None else {}
+    return validate_declared(_DeclaredCapabilities, f"Agent '{agent_name}'", declared).capabilities
 
+
+def _check_capabilities_registered(agent_name: str, refs: list[CapabilityRef]) -> None:
+    """Fail when *refs* names a capability the registry does not hold.
+
+    Raises:
+        CapabilityNotFoundError: Naming the agent, the unknown capability and
+            the registered ones.
+    """
     registry = get_capability_registry()
-    refs: list[CapabilityRef] = []
-    for index, item in enumerate(raw):
-        entry = f"Agent '{agent_name}' capabilities[{index}]"
-        if isinstance(item, str):
-            ref = CapabilityRef(name=item)
-        elif isinstance(item, dict):
-            if "name" not in item:
-                raise ValueError(f"{entry} is missing the required 'name' key.")
-            ref = validate_declared(
-                CapabilityRef, entry, {"name": item["name"], "config": item.get("config") or {}}
-            )
-        else:
-            raise TypeError(f"{entry} must be a string or mapping, got {type(item).__name__}.")
-
+    for ref in refs:
         if not registry.is_registered(ref.name):
             available = ", ".join(registry.list_names()) or "<none>"
             raise CapabilityNotFoundError(
                 f"Agent '{agent_name}' references unknown capability "
                 f"'{ref.name}'. Available: {available}"
             )
-        refs.append(ref)
-    return refs
 
 
 # ---------------------------------------------------------------------------
@@ -446,58 +497,59 @@ def _resolve_declared_model_settings(
 # Hosted tools resolution
 # ---------------------------------------------------------------------------
 
-_HOSTED_TOOL_ENTRY_KEYS = frozenset({"name", "config"})
+
+class _DeclaredHostedTool(_NamedEntry):
+    """One entry of an agent's ``hosted_tools:`` list: a hosted tool and its raw settings.
+
+    The name must be one :data:`HOSTED_TOOL_SETTINGS` knows. The ``config``
+    mapping is validated afterwards by that tool's own settings model.
+    """
+
+    @field_validator("name")
+    @classmethod
+    def _a_known_hosted_tool(cls, name: str) -> str:
+        if name not in HOSTED_TOOL_SETTINGS:
+            available = ", ".join(sorted(HOSTED_TOOL_SETTINGS))
+            raise ValueError(f"unknown hosted tool; available: {available}")
+        return name
 
 
-def _parse_hosted_tools(agent_name: str, raw: Any) -> list[HostedToolSettings]:
-    """Parse the ``hosted_tools:`` list on an agent entry into typed settings.
+class _DeclaredHostedTools(BaseModel):
+    """The ``hosted_tools:`` list on an agent entry: the hosted tools it uses."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hosted_tools: list[_DeclaredHostedTool] = []
+
+
+def _parse_hosted_tools(agent_name: str, raw: dict[str, Any]) -> list[HostedToolSettings]:
+    """Validate the ``hosted_tools:`` list on an agent entry into typed settings.
 
     Each entry is a hosted tool's name, or a mapping with a ``name`` and an
-    optional ``config`` mapping of that tool's settings. A missing or null list
-    declares none.
+    optional ``config`` mapping of that tool's settings. A key the agent leaves
+    out, or sets to null, declares none.
 
     Raises:
-        ValueError: When the list or an entry is malformed, names a hosted tool
-            :data:`HOSTED_TOOL_SETTINGS` does not know, or carries settings that
-            tool does not accept. The message names the agent and the entry.
+        ValueError: When ``hosted_tools`` is not a list, an entry is neither a
+            name nor a mapping (``hosted_tools: [5]``), or a mapping entry has
+            no ``name``, a ``name`` that is not a string or not a hosted tool
+            :data:`HOSTED_TOOL_SETTINGS` knows, a ``config`` that is not a
+            mapping or a key other than ``name`` and ``config``. The message
+            names the agent and the entry's position (``hosted_tools.0``). Also
+            when an entry's ``config`` carries settings its tool does not
+            accept, naming the agent, the entry and the tool
+            (``hosted_tools.0 (code_interpreter)``).
     """
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        raise ValueError(
-            f"Agent '{agent_name}' has invalid 'hosted_tools' — "
-            f"expected a list, got {type(raw).__name__}."
+    declared = {"hosted_tools": raw["hosted_tools"]} if raw.get("hosted_tools") is not None else {}
+    entries = validate_declared(_DeclaredHostedTools, f"Agent '{agent_name}'", declared)
+    return [
+        validate_declared(
+            HOSTED_TOOL_SETTINGS[entry.name],
+            f"Agent '{agent_name}' hosted_tools.{index} ({entry.name})",
+            entry.config,
         )
-
-    parsed: list[HostedToolSettings] = []
-    for index, item in enumerate(raw):
-        entry = f"Agent '{agent_name}' hosted_tools[{index}]"
-        name: Any
-        config: Any
-        if isinstance(item, str):
-            name, config = item, {}
-        elif isinstance(item, dict):
-            unknown = sorted(set(item) - _HOSTED_TOOL_ENTRY_KEYS)
-            if unknown:
-                raise ValueError(
-                    f"{entry} has unknown keys {unknown}; an entry takes 'name' and 'config'."
-                )
-            if "name" not in item:
-                raise ValueError(f"{entry} is missing the required 'name' key.")
-            name, config = item["name"], item.get("config") or {}
-        else:
-            raise ValueError(
-                f"{entry} must be a hosted tool name or mapping, got {type(item).__name__}."
-            )
-
-        if not isinstance(name, str):
-            raise ValueError(f"{entry} has a 'name' that is not a string: {name!r}.")
-        settings_model = HOSTED_TOOL_SETTINGS.get(name)
-        if settings_model is None:
-            available = ", ".join(sorted(HOSTED_TOOL_SETTINGS))
-            raise ValueError(f"{entry} names unknown hosted tool {name!r}. Available: {available}")
-        parsed.append(validate_declared(settings_model, f"{entry} ({name})", config))
-    return parsed
+        for index, entry in enumerate(entries.hosted_tools)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +573,7 @@ class AgentCatalog:
 
     def __init__(
         self,
-        tool_groups: dict[str, list[str]],
+        tool_groups: dict[str, list[str]] | None,
         raw_agents: dict[str, dict[str, Any]],
         knowledge: dict[str, str] | None = None,
         raw_mcp_servers: dict[str, dict[str, Any]] | None = None,
@@ -532,12 +584,14 @@ class AgentCatalog:
         Every mapping is copied, so a later edit to a caller's dict does not
         reach the catalog and two catalogs built from the same data never share
         one mapping. ``knowledge`` is read once, here, into each agent's
-        knowledge text, so a scope added to it later reaches no agent; the
-        other three nest a mutable value — a group's tool list, an agent block,
-        an MCP server block — so they are copied all the way down.
+        knowledge text, so a scope added to it later reaches no agent;
+        ``tool_groups`` is rebuilt by its validation, a group's tool list
+        included; the other two nest a mutable value — an agent block, an MCP
+        server block — so they are copied all the way down.
 
         Args:
-            tool_groups: Named tool sets, referenced via ``group: name``.
+            tool_groups: Named tool sets, referenced via ``group: name``. None
+                declares no group.
             raw_agents: Raw agent entries, keyed by agent name.
             knowledge: Pre-loaded knowledge text, keyed by scope name.
             raw_mcp_servers: Raw ``mcp_servers`` blocks, keyed by server name.
@@ -546,23 +600,28 @@ class AgentCatalog:
                 that declares none of its own inherits.
 
         Raises:
-            ValueError: When an agent is missing its ``model`` or
-                ``description``, or declares a ``guardrails``, ``max_turns``,
+            ValueError: When the ``tool_groups`` block is not a mapping of
+                group names to lists of tool names, when an agent is missing its
+                ``model`` or ``description``, or declares a ``guardrails``, ``max_turns``,
                 ``error_recovery``, ``invalid_output_recovery``,
                 ``model_timeout`` or ``tool_rules`` value ``AgentYamlEntry``
                 does not accept, when the ``defaults:`` block or an agent
                 declares an ``effort``, ``verbosity`` or ``reasoning_summary``
                 the model does not accept, an agent's ``knowledge`` is not a
-                list of scope names, an agent's ``hosted_tools`` names an unknown hosted
-                tool or settings it does not accept, or an agent's
+                list of scope names, an agent's ``capabilities`` is not a list
+                of capability names or ``name``/``config`` mappings, an
+                agent's ``hosted_tools`` is not a list of hosted tool names or
+                ``name``/``config`` mappings, names an unknown hosted tool or
+                carries settings it does not accept, or an agent's
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
                 not a mapping or carries a key or value its model rejects, or an
                 ``mcp_servers`` block is not a mapping or carries a key or value
                 ``MCPServerConfig`` rejects. The message names the agent, the MCP
                 server or the block, and the offending key or entry, so a typo
-                fails the load rather than a run.
+                fails the load rather than a run. A non-name inside a group is
+                named as the group's entry (``nav.1``), not as the agent's.
         """
-        self._tool_groups: dict[str, list[str]] = copy.deepcopy(tool_groups)
+        self._tool_groups: dict[str, list[str]] = _parse_tool_groups(tool_groups)
         self._raw_agents: dict[str, dict[str, Any]] = copy.deepcopy(raw_agents)
         self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
 
@@ -582,9 +641,11 @@ class AgentCatalog:
             name: _resolve_declared_model_settings(name, raw, defaults)
             for name, raw in self._raw_agents.items()
         }
+        self._capabilities: dict[str, list[CapabilityRef]] = {
+            name: _parse_capabilities(name, raw) for name, raw in self._raw_agents.items()
+        }
         self._hosted_tools: dict[str, list[HostedToolSettings]] = {
-            name: _parse_hosted_tools(name, raw.get("hosted_tools"))
-            for name, raw in self._raw_agents.items()
+            name: _parse_hosted_tools(name, raw) for name, raw in self._raw_agents.items()
         }
         self._optional_blocks: dict[str, _OptionalBlocks] = {
             name: _parse_optional_blocks(name, raw) for name, raw in self._raw_agents.items()
@@ -616,6 +677,8 @@ class AgentCatalog:
         Raises:
             KeyError: If the agent is not defined in agents.yaml, or its tools
                 reference an unknown tool group.
+            CapabilityNotFoundError: If its ``capabilities`` names a capability
+                the registry does not hold.
             ValueError: If the resolved tools list is not a list of tool names.
                 The rest of the entry was validated when the catalog loaded.
         """
@@ -624,17 +687,20 @@ class AgentCatalog:
             raise KeyError(f"Agent '{name}' not found in agents.yaml. " f"Available: {available}")
         # Copied on the way out for the same reason the constructor copies on the
         # way in. Pydantic rebuilds only the containers it has a declared type
-        # for and stops at ``Any``: the values inside a tool rule and inside a
-        # ``CapabilityRef.config`` are handed over as-is, so without these copies
-        # they would be the catalog's own objects and editing a resolved entry
-        # would change what every later ``get()`` returns.
+        # for and stops at ``Any``: the values inside a tool rule are handed over
+        # as-is, so without these copies they would be the catalog's own objects
+        # and editing a resolved entry would change what every later ``get()``
+        # returns.
         raw = copy.deepcopy(self._raw_agents[name])
         entry_keys = copy.deepcopy(self._declared_entry_keys[name])
-        # The blocks were validated at load into mutable models, and Pydantic
-        # hands a model instance through as-is, so each entry gets its own copy.
+        # The blocks and the capability references were validated at load into
+        # mutable models, and Pydantic hands a model instance through as-is — a
+        # ``CapabilityRef.config`` included — so each entry gets its own copy.
         blocks = copy.deepcopy(self._optional_blocks[name])
-
-        capabilities = _parse_capabilities(name, raw.get("capabilities", []))
+        capabilities = copy.deepcopy(self._capabilities[name])
+        # A capability may be registered after the catalog loads, so whether each
+        # name is known is checked here rather than at load.
+        _check_capabilities_registered(name, capabilities)
         declared = self._declared_model_settings[name]
 
         # The tools list resolves against *config*, so it is validated here rather
@@ -811,12 +877,14 @@ def load_agent_catalog(
         AgentCatalog with all agent entries and pre-loaded knowledge.
 
     Raises:
-        ValueError: When an agent is missing its ``model`` or ``description`` or
-            declares an invalid ``guardrails``, ``max_turns``,
+        ValueError: When the ``tool_groups`` block is not a mapping of group
+            names to lists of tool names, when an agent is missing its
+            ``model`` or ``description`` or declares an invalid ``guardrails``, ``max_turns``,
             ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
             or ``tool_rules``, when the ``defaults:`` block or an agent declares
             an invalid ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
-            ``hosted_tools`` names an unknown hosted tool or invalid settings, or
+            ``hosted_tools`` is malformed, names an unknown hosted tool or carries
+            invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
             block is invalid, or an ``mcp_servers`` block is invalid.
     """
@@ -843,7 +911,7 @@ def load_agent_catalog(
         knowledge = _load_knowledge_dir(kdir)
 
     return AgentCatalog(
-        tool_groups=data.get("tool_groups", {}),
+        tool_groups=data.get("tool_groups"),
         raw_agents=data.get("agents", {}),
         knowledge=knowledge,
         raw_mcp_servers=data.get("mcp_servers", {}),
