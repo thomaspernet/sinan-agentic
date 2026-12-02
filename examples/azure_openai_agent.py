@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import os
 
-from agents import Agent, Runner
+from agents import Runner
 from pydantic import SecretStr
 
 from sinan_agentic_core import (
@@ -31,7 +31,7 @@ from sinan_agentic_core import (
     AgentSession,
     AzureOpenAIProviderConfig,
     configure_llm_provider,
-    get_agent_registry,
+    create_agent_from_registry,
     register_agent,
 )
 
@@ -66,16 +66,10 @@ async def run() -> None:
     deployment = os.environ["AZURE_OPENAI_DEPLOYMENT"]
     _register_agent(deployment)
 
-    agent_def = get_agent_registry().get("azure_assistant")
-    if agent_def is None:
-        raise RuntimeError("azure_assistant was not registered")
-
-    sdk_agent = Agent(
-        name=agent_def.name,
-        instructions=agent_def.instructions,
-        model=agent_def.model,
-        tools=[],
-    )
+    # Build the SDK Agent from its registered definition: its model, and its
+    # instructions resolved against the definition, so a callable such as
+    # InstructionBuilder.callable() works here as well as static text.
+    sdk_agent = create_agent_from_registry("azure_assistant")
 
     session = AgentSession(session_id="azure-example")
     await session.add_items([{"role": "user", "content": "What is the capital of France?"}])
