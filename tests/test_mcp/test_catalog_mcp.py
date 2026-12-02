@@ -231,6 +231,43 @@ def test_agent_catalog_rejects_an_mcp_server_block_that_is_not_a_mapping():
         )
 
 
+def test_agent_catalog_rejects_an_mcp_servers_block_that_is_not_a_mapping():
+    """The top-level block itself fails the load naming the block, not an AttributeError."""
+    with pytest.raises(
+        ValueError,
+        match=r"The 'mcp_servers' block is invalid: Input should be a valid dictionary",
+    ) as excinfo:
+        AgentCatalog(
+            tool_groups={},
+            raw_agents={},
+            raw_mcp_servers=["knowledge_graph"],  # type: ignore[arg-type]
+        )
+
+    assert isinstance(excinfo.value.__cause__, ValidationError)
+
+
+def test_load_agent_catalog_rejects_a_list_mcp_servers_block(tmp_path):
+    """`mcp_servers: [x]` fails load_agent_catalog() naming the block."""
+    path = tmp_path / "agents.yaml"
+    path.write_text("agents: {}\nmcp_servers: [knowledge_graph]\n")
+
+    with pytest.raises(
+        ValueError,
+        match=r"The 'mcp_servers' block is invalid: Input should be a valid dictionary",
+    ) as excinfo:
+        load_agent_catalog(path)
+
+    assert isinstance(excinfo.value.__cause__, ValidationError)
+
+
+def test_load_agent_catalog_null_mcp_servers_block_declares_no_server(tmp_path):
+    """`mcp_servers:` left empty declares no server."""
+    path = tmp_path / "agents.yaml"
+    path.write_text("agents: {}\nmcp_servers:\n")
+
+    assert load_agent_catalog(path).list_mcp_servers() == []
+
+
 @pytest.mark.parametrize("key", ["tools", "write_tools"])
 @pytest.mark.parametrize(
     ("declared", "message"),
