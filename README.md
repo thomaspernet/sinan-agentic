@@ -402,6 +402,8 @@ if catalog.is_enabled("web_search_agent", config=my_config):
     ))
 ```
 
+The `when:` clause is validated when the catalog loads: a value that is not a dot-path string fails `load_agent_catalog()` with a `ValueError` naming the agent (`when: 5` reads `Agent 'web_search_agent' has an invalid 'when'`) rather than raising from `is_enabled()` at runtime. The same load rejects any key on an agent entry the catalog does not read, so a misspelt `capabilites:` reads `Agent 'web_search_agent' has an invalid 'capabilites'` instead of leaving the agent without its capabilities.
+
 ### Hosted tools (code interpreter)
 
 OpenAI's hosted tools run on OpenAI's servers, not in your process. List the ones an agent uses under `hosted_tools:` — by name, or as a mapping with `name` and the tool's `config`. Code interpreter is declarable today; with no `container_id` the API creates a container automatically, so the agent can compute over data and draw plots without you running a sandbox.

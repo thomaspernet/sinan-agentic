@@ -1828,6 +1828,85 @@ class TestDeclaredEntryKeysAreValidatedAtLoad:
             load_agent_catalog(path)
 
 
+class TestAgentEntryKeysAndConditionAreValidatedAtLoad:
+    """A key the catalog does not read, or a ``when`` that is not a dot path, fails the load."""
+
+    @staticmethod
+    def _catalog(**keys: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "fine": {"model": "fast", "description": "Declares nothing"},
+                "researcher": {"model": "fast", "description": "Reads papers", **keys},
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("capabilites", ["turn_budget"]),
+            ("hosted_tool", ["code_interpreter"]),
+            ("whn", "web.enabled"),
+        ],
+    )
+    def test_an_unknown_key_fails_the_load(self, key: str, value: Any) -> None:
+        with pytest.raises(
+            ValueError,
+            match=rf"Agent 'researcher' has an invalid '{key}': Extra inputs are not permitted",
+        ) as excinfo:
+            self._catalog(**{key: value})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    @pytest.mark.parametrize("value", [5, ["web.enabled"], {"path": "web.enabled"}])
+    def test_a_when_that_is_not_a_string_fails_the_load(self, value: Any) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Agent 'researcher' has an invalid 'when': Input should be a valid string",
+        ) as excinfo:
+            self._catalog(when=value)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_every_key_the_catalog_reads_loads(self) -> None:
+        catalog = self._catalog(
+            guardrails=[],
+            max_turns=5,
+            error_recovery=True,
+            invalid_output_recovery=True,
+            model_timeout=10,
+            tool_rules={},
+            effort="low",
+            verbosity="low",
+            reasoning_summary="auto",
+            tools=["think"],
+            knowledge=["global"],
+            capabilities=[],
+            hosted_tools=[],
+            turn_budget={},
+            model_retry={},
+            tool_output_trim={},
+            when="web.enabled",
+        )
+
+        assert catalog.is_enabled("researcher", config=_make_config(**{"web.enabled": True}))
+
+    def test_a_null_when_declares_no_condition(self) -> None:
+        assert self._catalog(when=None).is_enabled("researcher") is True
+
+    def test_an_unknown_key_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    capabilites: [turn_budget]
+            """))
+        with pytest.raises(ValueError, match=r"Agent 'researcher' has an invalid 'capabilites'"):
+            load_agent_catalog(path)
+
+
 class TestDeclaredToolsAreValidatedAtLoad:
     """An agent's tools list is validated when the catalog loads, naming the agent and entry."""
 

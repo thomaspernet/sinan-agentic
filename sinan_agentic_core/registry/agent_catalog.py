@@ -10,7 +10,10 @@ Features:
   - Tools list: an agent's ``tools:`` holds tool names, ``{group: name}`` and
     ``{tool: name, when: dot.path}`` entries. Validated when the catalog loads;
     ``get()`` expands the groups and evaluates the conditions.
-  - Agent-level conditions: ``when: dot.path`` on the agent entry
+  - Agent-level conditions: ``when: dot.path`` on the agent entry. Validated
+    when the catalog loads; ``is_enabled()`` evaluates it.
+  - Unknown keys: a key on an agent entry the catalog does not read fails the
+    load, naming the agent and the key, instead of being dropped.
   - Knowledge files: optional ``knowledge/`` directory with per-scope YAML files.
     Agents reference scopes via ``knowledge: [global, chatbot]`` in their entry.
     The list is validated and its content resolved once, when the catalog loads,
@@ -52,7 +55,7 @@ Usage::
 
 import copy
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -567,6 +570,57 @@ def _parse_declared_entry_keys(agent_name: str, raw: dict[str, Any]) -> dict[str
 
 
 # ---------------------------------------------------------------------------
+# Agent condition and unknown keys
+# ---------------------------------------------------------------------------
+
+
+class _DeclaredAgentCondition(BaseModel):
+    """The keys of an agent entry no other parse reads: its ``when`` condition.
+
+    Unknown keys are rejected, so once every other parse has taken its own keys
+    a key left over is one nothing reads — a misspelt ``capabilites`` fails the
+    load instead of leaving the agent without its capabilities.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    when: str | None = None
+
+
+def _entry_keys_read_elsewhere() -> frozenset[str]:
+    """The agent entry keys a parse other than :func:`_parse_agent_condition` reads.
+
+    Taken from those parses' own models, so a key they come to read is known
+    here without a second list naming it. The optional blocks' keys are the
+    field names of :class:`_OptionalBlocks`.
+    """
+    return frozenset().union(
+        _DECLARED_ENTRY_KEYS,
+        DeclaredModelSettings.model_fields,
+        _DeclaredTools.model_fields,
+        _DeclaredKnowledge.model_fields,
+        _DeclaredCapabilities.model_fields,
+        _DeclaredHostedTools.model_fields,
+        (block.name for block in fields(_OptionalBlocks)),
+    )
+
+
+def _parse_agent_condition(agent_name: str, raw: dict[str, Any]) -> str | None:
+    """Validate the keys of an agent entry no other parse reads, and return its ``when``.
+
+    A key the agent leaves out, or sets to null, declares no condition.
+
+    Raises:
+        ValueError: When ``when`` is not a dot-path string (``when: 5``), or the
+            entry carries a key no parse reads (``capabilites: [turn_budget]``).
+            The message names the agent and the key.
+    """
+    read_elsewhere = _entry_keys_read_elsewhere()
+    unread = {key: value for key, value in raw.items() if key not in read_elsewhere}
+    return validate_declared(_DeclaredAgentCondition, f"Agent '{agent_name}'", unread).when
+
+
+# ---------------------------------------------------------------------------
 # MCP server resolution
 # ---------------------------------------------------------------------------
 
@@ -748,7 +802,9 @@ class AgentCatalog:
                 ``name``/``config`` mappings, names an unknown hosted tool or
                 carries settings it does not accept, or an agent's
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
-                not a mapping or carries a key or value its model rejects, or the
+                not a mapping or carries a key or value its model rejects, an
+                agent's ``when`` is not a dot-path string, an agent entry
+                carries a key the catalog does not read, or the
                 ``mcp_servers`` block is not a mapping of server names to blocks,
                 or a server's block is not a mapping or carries a key or value
                 ``MCPServerConfig`` rejects, or its ``tools`` or ``write_tools`` is
@@ -789,6 +845,11 @@ class AgentCatalog:
         }
         self._optional_blocks: dict[str, _OptionalBlocks] = {
             name: _parse_optional_blocks(name, raw) for name, raw in self._raw_agents.items()
+        }
+        # Last of the agent parses: each one above reports a bad value under its
+        # own key, and what is left after them is a ``when`` or a key none reads.
+        self._conditions: dict[str, str | None] = {
+            name: _parse_agent_condition(name, raw) for name, raw in self._raw_agents.items()
         }
         # A server's tool lists resolve against the config ``get_mcp_server()`` is
         # given, so the load validates them as declared and checks the rest of the
@@ -868,14 +929,12 @@ class AgentCatalog:
         """Check if an agent passes its ``when`` condition.
 
         Returns ``True`` when the agent has no ``when`` clause.
-        Returns ``False`` when the agent is not in the catalog.
+        Returns ``False`` when the agent is not in the catalog. The clause was
+        validated as a dot-path string when the catalog loaded.
         """
-        if name not in self._raw_agents:
+        if name not in self._conditions:
             return False
-        when = self._raw_agents[name].get("when")
-        if not when:
-            return True
-        return _check_condition(when, config)
+        return _check_condition(self._conditions[name], config)
 
     def list_agents(self) -> list[str]:
         """List all agent names in the catalog."""
@@ -1024,7 +1083,9 @@ def load_agent_catalog(
             ``tools`` list is malformed, an agent's ``hosted_tools`` is malformed,
             names an unknown hosted tool or carries invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
-            block is invalid, or the ``mcp_servers`` block is not a mapping of
+            block is invalid, an agent's ``when`` is not a dot-path string, an
+            agent entry carries a key the catalog does not read, or the
+            ``mcp_servers`` block is not a mapping of
             server names to blocks, or a server's block, its ``tools`` and
             ``write_tools`` lists included, is invalid.
     """
