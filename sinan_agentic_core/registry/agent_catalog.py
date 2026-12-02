@@ -9,7 +9,8 @@ Features:
   - Agent-level conditions: ``when: dot.path`` on the agent entry
   - Knowledge files: optional ``knowledge/`` directory with per-scope YAML files.
     Agents reference scopes via ``knowledge: [global, chatbot]`` in their entry.
-    Content is loaded once at startup and cached on ``AgentYamlEntry.knowledge_text``.
+    The list is validated and its content resolved once, when the catalog loads,
+    and handed out as ``AgentYamlEntry.knowledge_text``.
   - Model settings: ``effort``, ``verbosity`` and ``reasoning_summary`` on an
     agent, with a top-level ``defaults:`` block covering every agent that
     declares none. Validated when the catalog loads; ``get()`` returns the
@@ -530,10 +531,10 @@ class AgentCatalog:
 
         Every mapping is copied, so a later edit to a caller's dict does not
         reach the catalog and two catalogs built from the same data never share
-        one mapping. ``knowledge`` holds plain strings, which a shallow copy
-        already detaches; the other three nest a mutable value — a group's tool
-        list, an agent block, an MCP server block — so they are copied all the
-        way down.
+        one mapping. ``knowledge`` is read once, here, into each agent's
+        knowledge text, so a scope added to it later reaches no agent; the
+        other three nest a mutable value — a group's tool list, an agent block,
+        an MCP server block — so they are copied all the way down.
 
         Args:
             tool_groups: Named tool sets, referenced via ``group: name``.
@@ -551,7 +552,8 @@ class AgentCatalog:
                 ``model_timeout`` or ``tool_rules`` value ``AgentYamlEntry``
                 does not accept, when the ``defaults:`` block or an agent
                 declares an ``effort``, ``verbosity`` or ``reasoning_summary``
-                the model does not accept, an agent's ``hosted_tools`` names an unknown hosted
+                the model does not accept, an agent's ``knowledge`` is not a
+                list of scope names, an agent's ``hosted_tools`` names an unknown hosted
                 tool or settings it does not accept, or an agent's
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
                 not a mapping or carries a key or value its model rejects, or an
@@ -562,7 +564,6 @@ class AgentCatalog:
         """
         self._tool_groups: dict[str, list[str]] = copy.deepcopy(tool_groups)
         self._raw_agents: dict[str, dict[str, Any]] = copy.deepcopy(raw_agents)
-        self._knowledge: dict[str, str] = dict(knowledge or {})
         self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
 
         defaults = validate_declared(
@@ -572,6 +573,10 @@ class AgentCatalog:
         # rather than the first get() — or the first run — that reads it.
         self._declared_entry_keys: dict[str, dict[str, Any]] = {
             name: _parse_declared_entry_keys(name, raw) for name, raw in self._raw_agents.items()
+        }
+        self._knowledge_text: dict[str, str] = {
+            name: _resolve_knowledge(_parse_knowledge_scopes(name, raw), knowledge or {})
+            for name, raw in self._raw_agents.items()
         }
         self._declared_model_settings: dict[str, DeclaredModelSettings] = {
             name: _resolve_declared_model_settings(name, raw, defaults)
@@ -640,7 +645,7 @@ class AgentCatalog:
             {
                 **entry_keys,
                 "tools": _resolve_tools(raw.get("tools", []), self._tool_groups, config),
-                "knowledge_text": _resolve_knowledge(raw.get("knowledge", []), self._knowledge),
+                "knowledge_text": self._knowledge_text[name],
                 "turn_budget": blocks.turn_budget,
                 "model_retry": blocks.model_retry,
                 "tool_output_trim": blocks.tool_output_trim,
@@ -721,6 +726,29 @@ class AgentCatalog:
 # ---------------------------------------------------------------------------
 # Knowledge resolution
 # ---------------------------------------------------------------------------
+
+
+class _DeclaredKnowledge(BaseModel):
+    """The ``knowledge:`` list on an agent entry: the scope names it reads."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    knowledge: list[str] = []
+
+
+def _parse_knowledge_scopes(agent_name: str, raw: dict[str, Any]) -> list[str]:
+    """Validate the ``knowledge:`` list on an agent entry and return its scope names.
+
+    A key the agent leaves out, or sets to null, declares no scope. A scope name
+    the knowledge map does not hold is not an error here: it resolves to nothing.
+
+    Raises:
+        ValueError: When ``knowledge`` is not a list, or an entry in it is not a
+            name (``knowledge: [global, 5]``). The message names the agent and
+            the entry's position (``knowledge.1``).
+    """
+    declared = {"knowledge": raw["knowledge"]} if raw.get("knowledge") is not None else {}
+    return validate_declared(_DeclaredKnowledge, f"Agent '{agent_name}'", declared).knowledge
 
 
 def _resolve_knowledge(
