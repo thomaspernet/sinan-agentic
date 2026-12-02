@@ -20,6 +20,9 @@ Features:
   - Optional blocks: ``turn_budget:``, ``model_retry:`` and
     ``tool_output_trim:`` on an agent. Validated when the catalog loads; an
     empty mapping opts in with defaults.
+  - Entry keys: ``model``, ``description``, ``guardrails``, ``max_turns``,
+    ``error_recovery``, ``invalid_output_recovery``, ``model_timeout`` and
+    ``tool_rules`` on an agent. Validated when the catalog loads.
   - MCP servers: ``mcp_servers:`` blocks. Validated when the catalog loads,
     except for their tool lists, which ``get_mcp_server()`` resolves against
     the config it is given.
@@ -345,6 +348,43 @@ def _parse_optional_blocks(agent_name: str, raw: dict[str, Any]) -> _OptionalBlo
 
 
 # ---------------------------------------------------------------------------
+# Declared entry keys
+# ---------------------------------------------------------------------------
+
+# The agent entry keys ``get()`` hands to :class:`AgentYamlEntry` as declared,
+# with no resolution against a config, a registry or another block.
+_DECLARED_ENTRY_KEYS = frozenset(
+    {
+        "model",
+        "description",
+        "guardrails",
+        "max_turns",
+        "error_recovery",
+        "invalid_output_recovery",
+        "model_timeout",
+        "tool_rules",
+    }
+)
+
+
+def _parse_declared_entry_keys(agent_name: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate the keys an agent entry hands to :class:`AgentYamlEntry` as declared.
+
+    Returns the validated values of every key in :data:`_DECLARED_ENTRY_KEYS`,
+    an undeclared one at its :class:`AgentYamlEntry` default.
+
+    Raises:
+        ValueError: When ``model`` or ``description`` is missing, or a key
+            carries a value :class:`AgentYamlEntry` does not accept
+            (``model_timeout: 0``, ``max_turns: many``). The message names the
+            agent and the offending key.
+    """
+    declared = {key: raw[key] for key in _DECLARED_ENTRY_KEYS if key in raw}
+    entry = validate_declared(AgentYamlEntry, f"Agent '{agent_name}'", declared)
+    return entry.model_dump(include=set(_DECLARED_ENTRY_KEYS))
+
+
+# ---------------------------------------------------------------------------
 # MCP server resolution
 # ---------------------------------------------------------------------------
 
@@ -504,9 +544,13 @@ class AgentCatalog:
                 that declares none of its own inherits.
 
         Raises:
-            ValueError: When the ``defaults:`` block or an agent declares an
-                ``effort``, ``verbosity`` or ``reasoning_summary`` the model does
-                not accept, an agent's ``hosted_tools`` names an unknown hosted
+            ValueError: When an agent is missing its ``model`` or
+                ``description``, or declares a ``guardrails``, ``max_turns``,
+                ``error_recovery``, ``invalid_output_recovery``,
+                ``model_timeout`` or ``tool_rules`` value ``AgentYamlEntry``
+                does not accept, when the ``defaults:`` block or an agent
+                declares an ``effort``, ``verbosity`` or ``reasoning_summary``
+                the model does not accept, an agent's ``hosted_tools`` names an unknown hosted
                 tool or settings it does not accept, or an agent's
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
                 not a mapping or carries a key or value its model rejects, or an
@@ -525,6 +569,9 @@ class AgentCatalog:
         )
         # Resolved once, here, so an invalid value fails the load that declared it
         # rather than the first get() — or the first run — that reads it.
+        self._declared_entry_keys: dict[str, dict[str, Any]] = {
+            name: _parse_declared_entry_keys(name, raw) for name, raw in self._raw_agents.items()
+        }
         self._declared_model_settings: dict[str, DeclaredModelSettings] = {
             name: _resolve_declared_model_settings(name, raw, defaults)
             for name, raw in self._raw_agents.items()
@@ -566,10 +613,11 @@ class AgentCatalog:
         # Copied on the way out for the same reason the constructor copies on the
         # way in. Pydantic rebuilds only the containers it has a declared type
         # for and stops at ``Any``: the values inside a tool rule and inside a
-        # ``CapabilityRef.config`` are handed over as-is, so without this copy
+        # ``CapabilityRef.config`` are handed over as-is, so without these copies
         # they would be the catalog's own objects and editing a resolved entry
         # would change what every later ``get()`` returns.
         raw = copy.deepcopy(self._raw_agents[name])
+        entry_keys = copy.deepcopy(self._declared_entry_keys[name])
         # The blocks were validated at load into mutable models, and Pydantic
         # hands a model instance through as-is, so each entry gets its own copy.
         blocks = copy.deepcopy(self._optional_blocks[name])
@@ -578,20 +626,13 @@ class AgentCatalog:
         declared = self._declared_model_settings[name]
 
         return AgentYamlEntry(
-            model=raw["model"],
-            description=raw["description"],
+            **entry_keys,
             tools=_resolve_tools(raw.get("tools", []), self._tool_groups, config),
-            guardrails=raw.get("guardrails", []),
             knowledge_text=_resolve_knowledge(raw.get("knowledge", []), self._knowledge),
-            max_turns=raw.get("max_turns"),
             turn_budget=blocks.turn_budget,
-            error_recovery=raw.get("error_recovery", True),
-            invalid_output_recovery=raw.get("invalid_output_recovery", True),
             model_retry=blocks.model_retry,
-            model_timeout=raw.get("model_timeout"),
             tool_output_trim=blocks.tool_output_trim,
             capabilities=capabilities,
-            tool_rules=raw.get("tool_rules", {}),
             effort=declared.effort,
             verbosity=declared.verbosity,
             reasoning_summary=declared.reasoning_summary,
@@ -729,8 +770,11 @@ def load_agent_catalog(
         AgentCatalog with all agent entries and pre-loaded knowledge.
 
     Raises:
-        ValueError: When the ``defaults:`` block or an agent declares an invalid
-            ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
+        ValueError: When an agent is missing its ``model`` or ``description`` or
+            declares an invalid ``guardrails``, ``max_turns``,
+            ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
+            or ``tool_rules``, when the ``defaults:`` block or an agent declares
+            an invalid ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
             ``hosted_tools`` names an unknown hosted tool or invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
             block is invalid, or an ``mcp_servers`` block is invalid.
