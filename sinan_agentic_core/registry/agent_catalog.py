@@ -731,6 +731,8 @@ class AgentCatalog:
 class _DeclaredKnowledge(BaseModel):
     """The ``knowledge:`` list on an agent entry: the scope names it reads."""
 
+    model_config = ConfigDict(extra="forbid")
+
     knowledge: list[str] = []
 
 
