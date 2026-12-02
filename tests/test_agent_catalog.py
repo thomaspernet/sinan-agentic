@@ -763,6 +763,85 @@ class TestDeclaredKnowledgeIsValidatedAtLoad:
             load_agent_catalog(path)
 
 
+class TestDeclaredToolGroupsAreValidatedAtLoad:
+    """Each group is a list of tool names, checked at load and named as the group's entry."""
+
+    @staticmethod
+    def _catalog(tool_groups: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups=tool_groups,
+            raw_agents={
+                "researcher": {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "tools": [{"group": "nav"}],
+                },
+            },
+        )
+
+    def test_a_group_declared_as_a_string_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'tool_groups' block has an invalid 'nav': "
+            r"Input should be a valid list \(got 'search'\)",
+        ) as excinfo:
+            self._catalog({"nav": "search"})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_tool_in_a_group_that_is_not_a_name_fails_at_load(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'tool_groups' block has an invalid 'nav.1': "
+            r"Input should be a valid string \(got 5\)",
+        ) as excinfo:
+            self._catalog({"nav": ["discover", 5]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_block_that_is_not_a_mapping_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'tool_groups' block is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            self._catalog(["discover"])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_valid_group_expands_on_get(self) -> None:
+        catalog = self._catalog({"nav": ["discover", "search"]})
+
+        assert catalog.get("researcher").tools == ["discover", "search"]
+
+    def test_a_null_block_declares_no_group(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                tool_groups:
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    tools: [discover]
+            """))
+
+        assert load_agent_catalog(path).get("researcher").tools == ["discover"]
+
+    def test_a_bad_group_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                tool_groups:
+                  nav: search
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    tools:
+                      - group: nav
+            """))
+        with pytest.raises(ValueError, match=r"The 'tool_groups' block has an invalid 'nav'"):
+            load_agent_catalog(path)
+
+
 # ---------------------------------------------------------------------------
 # load_agent_catalog with knowledge_dir
 # ---------------------------------------------------------------------------

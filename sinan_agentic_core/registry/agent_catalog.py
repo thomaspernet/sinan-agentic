@@ -4,7 +4,8 @@ Static agent config (model, description, tools, hosted tools) lives in YAML.
 Dynamic parts (instructions, output_dataclass) stay in Python.
 
 Features:
-  - tool_groups: reusable named tool sets, referenced via ``group: name``
+  - tool_groups: reusable named tool sets, referenced via ``group: name``.
+    Validated when the catalog loads: each group is a list of tool names.
   - Conditional tools: ``tool: name`` + ``when: dot.path`` (resolved against config)
   - Agent-level conditions: ``when: dot.path`` on the agent entry
   - Knowledge files: optional ``knowledge/`` directory with per-scope YAML files.
@@ -52,7 +53,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agents import Tool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel
 
 from ..core.capabilities import Capability
 from ..core.model_retry import ModelRetryConfig
@@ -216,6 +217,31 @@ def _check_condition(when: str | None, config: object | None) -> bool:
 # ---------------------------------------------------------------------------
 # Tool resolution
 # ---------------------------------------------------------------------------
+
+
+class _DeclaredToolGroups(RootModel[dict[str, list[str]]]):
+    """The top-level ``tool_groups:`` block: each group's name and the tool names it holds.
+
+    A root model rather than one with fields, because its keys are the group
+    names the YAML declares: there is no fixed key set for ``extra="forbid"``
+    to guard.
+    """
+
+
+def _parse_tool_groups(raw: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    """Validate the ``tool_groups:`` block and return a copy the caller does not share.
+
+    A null block declares no group. Validation rebuilds every dict and list, so
+    a later edit to *raw* cannot reach the result.
+
+    Raises:
+        ValueError: When the block is not a mapping, a group is not a list
+            (``tool_groups: {nav: search}``), or an entry in a group is not a
+            name (``tool_groups: {nav: [discover, 5]}``). The message names the
+            block and the group and position (``nav.1``).
+    """
+    declared = {} if raw is None else raw
+    return validate_declared(_DeclaredToolGroups, "The 'tool_groups' block", declared).root
 
 
 def _resolve_tools(
@@ -521,7 +547,7 @@ class AgentCatalog:
 
     def __init__(
         self,
-        tool_groups: dict[str, list[str]],
+        tool_groups: dict[str, list[str]] | None,
         raw_agents: dict[str, dict[str, Any]],
         knowledge: dict[str, str] | None = None,
         raw_mcp_servers: dict[str, dict[str, Any]] | None = None,
@@ -532,12 +558,14 @@ class AgentCatalog:
         Every mapping is copied, so a later edit to a caller's dict does not
         reach the catalog and two catalogs built from the same data never share
         one mapping. ``knowledge`` is read once, here, into each agent's
-        knowledge text, so a scope added to it later reaches no agent; the
-        other three nest a mutable value — a group's tool list, an agent block,
-        an MCP server block — so they are copied all the way down.
+        knowledge text, so a scope added to it later reaches no agent;
+        ``tool_groups`` is rebuilt by its validation, a group's tool list
+        included; the other two nest a mutable value — an agent block, an MCP
+        server block — so they are copied all the way down.
 
         Args:
-            tool_groups: Named tool sets, referenced via ``group: name``.
+            tool_groups: Named tool sets, referenced via ``group: name``. None
+                declares no group.
             raw_agents: Raw agent entries, keyed by agent name.
             knowledge: Pre-loaded knowledge text, keyed by scope name.
             raw_mcp_servers: Raw ``mcp_servers`` blocks, keyed by server name.
@@ -546,8 +574,9 @@ class AgentCatalog:
                 that declares none of its own inherits.
 
         Raises:
-            ValueError: When an agent is missing its ``model`` or
-                ``description``, or declares a ``guardrails``, ``max_turns``,
+            ValueError: When the ``tool_groups`` block is not a mapping of
+                group names to lists of tool names, when an agent is missing its
+                ``model`` or ``description``, or declares a ``guardrails``, ``max_turns``,
                 ``error_recovery``, ``invalid_output_recovery``,
                 ``model_timeout`` or ``tool_rules`` value ``AgentYamlEntry``
                 does not accept, when the ``defaults:`` block or an agent
@@ -560,9 +589,10 @@ class AgentCatalog:
                 ``mcp_servers`` block is not a mapping or carries a key or value
                 ``MCPServerConfig`` rejects. The message names the agent, the MCP
                 server or the block, and the offending key or entry, so a typo
-                fails the load rather than a run.
+                fails the load rather than a run. A non-name inside a group is
+                named as the group's entry (``nav.1``), not as the agent's.
         """
-        self._tool_groups: dict[str, list[str]] = copy.deepcopy(tool_groups)
+        self._tool_groups: dict[str, list[str]] = _parse_tool_groups(tool_groups)
         self._raw_agents: dict[str, dict[str, Any]] = copy.deepcopy(raw_agents)
         self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
 
@@ -811,8 +841,9 @@ def load_agent_catalog(
         AgentCatalog with all agent entries and pre-loaded knowledge.
 
     Raises:
-        ValueError: When an agent is missing its ``model`` or ``description`` or
-            declares an invalid ``guardrails``, ``max_turns``,
+        ValueError: When the ``tool_groups`` block is not a mapping of group
+            names to lists of tool names, when an agent is missing its
+            ``model`` or ``description`` or declares an invalid ``guardrails``, ``max_turns``,
             ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
             or ``tool_rules``, when the ``defaults:`` block or an agent declares
             an invalid ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
@@ -843,7 +874,7 @@ def load_agent_catalog(
         knowledge = _load_knowledge_dir(kdir)
 
     return AgentCatalog(
-        tool_groups=data.get("tool_groups", {}),
+        tool_groups=data.get("tool_groups"),
         raw_agents=data.get("agents", {}),
         knowledge=knowledge,
         raw_mcp_servers=data.get("mcp_servers", {}),
