@@ -87,6 +87,19 @@ class _DeclaredToolEntries(RootModel[dict[str, Any]]):
     """
 
 
+class _DeclaredToolsFile(BaseModel):
+    """The top level of ``tools.yaml``: the one block the catalog reads.
+
+    The block's value is left unchecked here: :class:`ToolCatalog` validates it
+    and names the block when it is malformed. This model guards the key set, so
+    a misspelt block (``tool:``) fails rather than loading an empty catalog.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tools: Any = None
+
+
 # ---------------------------------------------------------------------------
 # Catalog
 # ---------------------------------------------------------------------------
@@ -235,8 +248,10 @@ def load_tool_catalog(path: str | Path) -> ToolCatalog:
         ToolCatalog with all tool metadata.
 
     Raises:
-        ValueError: When the ``tools`` block is not a mapping, or a tool entry
-            is invalid; see :class:`ToolCatalog`.
+        ValueError: When the file is not a mapping, or declares a top-level key
+            other than ``tools`` (a misspelt ``tool:``), naming the file and the
+            key; when the ``tools`` block is not a mapping, or a tool entry is
+            invalid; see :class:`ToolCatalog`.
     """
     try:
         import yaml
@@ -251,6 +266,9 @@ def load_tool_catalog(path: str | Path) -> ToolCatalog:
         return ToolCatalog(raw_tools={})
 
     with open(path, encoding="utf-8") as f:
-        data: dict[str, Any] = yaml.safe_load(f) or {}
+        data = yaml.safe_load(f)
+    declared = validate_declared(
+        _DeclaredToolsFile, f"Tools file '{path}'", {} if data is None else data
+    )
 
-    return ToolCatalog(raw_tools=data.get("tools"))
+    return ToolCatalog(raw_tools=declared.tools)

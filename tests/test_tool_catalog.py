@@ -480,11 +480,32 @@ class TestLoadToolCatalog:
         catalog = load_tool_catalog(yaml_file)
         assert catalog.list_tools() == []
 
-    def test_file_without_tools_key(self, tmp_path: Path):
+    @pytest.mark.parametrize("key", ["tool", "other_key"])
+    def test_an_unknown_top_level_key_fails_the_load(self, tmp_path: Path, key: str):
+        """A misspelt ``tool:`` fails the load naming the file and the key, not loads empty."""
         yaml_file = tmp_path / "tools.yaml"
-        yaml_file.write_text("other_key: value\n")
-        catalog = load_tool_catalog(yaml_file)
-        assert catalog.list_tools() == []
+        yaml_file.write_text(f"{key}: {{}}\n")
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Tools file '{yaml_file}' has an invalid '{key}': "
+            r"Extra inputs are not permitted \(got \{\}\)",
+        ) as excinfo:
+            load_tool_catalog(yaml_file)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    @pytest.mark.parametrize("content", ["- search\n", "false\n", "0\n"])
+    def test_a_root_that_is_not_a_mapping_fails_the_load(self, tmp_path: Path, content: str):
+        """A list or falsy scalar root fails naming the file, not an ``AttributeError``."""
+        yaml_file = tmp_path / "tools.yaml"
+        yaml_file.write_text(content)
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Tools file '{yaml_file}' is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            load_tool_catalog(yaml_file)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     def test_a_list_tools_block_fails_the_load(self, tmp_path: Path):
         """``tools: [x]`` fails ``load_tool_catalog()`` naming the block."""
