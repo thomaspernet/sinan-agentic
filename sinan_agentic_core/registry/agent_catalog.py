@@ -17,6 +17,9 @@ Features:
   - Hosted tools: ``hosted_tools:`` lists OpenAI hosted tools (code
     interpreter) by name with typed settings. Validated when the catalog loads;
     ``AgentYamlEntry.build_hosted_tools()`` builds the SDK tool objects.
+  - Optional blocks: ``turn_budget:``, ``model_retry:`` and
+    ``tool_output_trim:`` on an agent. Validated when the catalog loads; an
+    empty mapping opts in with defaults.
 
 Usage::
 
@@ -37,6 +40,7 @@ Usage::
 
 import copy
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -287,32 +291,10 @@ def _parse_capabilities(agent_name: str, raw: Any) -> list[CapabilityRef]:
 
 
 # ---------------------------------------------------------------------------
-# Optional config blocks
+# Declared config validation
 # ---------------------------------------------------------------------------
 
 _ConfigT = TypeVar("_ConfigT", bound=BaseModel)
-
-
-def _parse_optional_block(
-    raw: dict[str, Any],
-    key: str,
-    model: type[_ConfigT],
-) -> _ConfigT | None:
-    """Build *model* from an optional config block on an agent entry.
-
-    Every optional block is fully defaulted, so an empty mapping is a
-    declaration — ``turn_budget: {}`` opts in with defaults. Only a missing
-    key (or an explicitly null one) means the agent opts out.
-    """
-    block = raw.get(key)
-    if block is None:
-        return None
-    return model(**block)
-
-
-# ---------------------------------------------------------------------------
-# Declared model settings resolution
-# ---------------------------------------------------------------------------
 
 
 def _validate_declared(model: type[_ConfigT], owner: str, raw: Any) -> _ConfigT:
@@ -333,6 +315,59 @@ def _validate_declared(model: type[_ConfigT], owner: str, raw: Any) -> _ConfigT:
         raise ValueError(
             f"{owner} has an invalid '{key}': {error['msg']} (got {error.get('input')!r})"
         ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Optional config blocks
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _OptionalBlocks:
+    """The optional config blocks one agent entry declares, validated."""
+
+    turn_budget: TurnBudgetConfig | None
+    model_retry: ModelRetryConfig | None
+    tool_output_trim: ToolOutputTrimConfig | None
+
+
+def _parse_optional_block(
+    agent_name: str,
+    raw: dict[str, Any],
+    key: str,
+    model: type[_ConfigT],
+) -> _ConfigT | None:
+    """Validate the optional config block *key* on an agent entry as *model*.
+
+    Every optional block is fully defaulted, so an empty mapping is a
+    declaration — ``turn_budget: {}`` opts in with defaults. Only a missing
+    key (or an explicitly null one) means the agent opts out.
+
+    Raises:
+        ValueError: When the block is not a mapping, carries a key *model* does
+            not define, or a value it does not accept. The message names the
+            agent, the block and the offending key.
+    """
+    block = raw.get(key)
+    if block is None:
+        return None
+    return _validate_declared(model, f"Agent '{agent_name}' {key}", block)
+
+
+def _parse_optional_blocks(agent_name: str, raw: dict[str, Any]) -> _OptionalBlocks:
+    """Validate every optional config block an agent entry declares."""
+    return _OptionalBlocks(
+        turn_budget=_parse_optional_block(agent_name, raw, "turn_budget", TurnBudgetConfig),
+        model_retry=_parse_optional_block(agent_name, raw, "model_retry", ModelRetryConfig),
+        tool_output_trim=_parse_optional_block(
+            agent_name, raw, "tool_output_trim", ToolOutputTrimConfig
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Declared model settings resolution
+# ---------------------------------------------------------------------------
 
 
 def _resolve_declared_model_settings(
@@ -457,10 +492,12 @@ class AgentCatalog:
         Raises:
             ValueError: When the ``defaults:`` block or an agent declares an
                 ``effort``, ``verbosity`` or ``reasoning_summary`` the model does
-                not accept, or an agent's ``hosted_tools`` names an unknown
-                hosted tool or settings it does not accept. The message names the
-                agent (or the block) and the offending key or entry, so a typo
-                fails the load rather than a run.
+                not accept, an agent's ``hosted_tools`` names an unknown hosted
+                tool or settings it does not accept, or an agent's
+                ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
+                not a mapping or carries a key or value its model rejects. The
+                message names the agent (or the block) and the offending key or
+                entry, so a typo fails the load rather than a run.
         """
         self._tool_groups: dict[str, list[str]] = copy.deepcopy(tool_groups)
         self._raw_agents: dict[str, dict[str, Any]] = copy.deepcopy(raw_agents)
@@ -479,6 +516,9 @@ class AgentCatalog:
         self._hosted_tools: dict[str, list[HostedToolSettings]] = {
             name: _parse_hosted_tools(name, raw.get("hosted_tools"))
             for name, raw in self._raw_agents.items()
+        }
+        self._optional_blocks: dict[str, _OptionalBlocks] = {
+            name: _parse_optional_blocks(name, raw) for name, raw in self._raw_agents.items()
         }
 
     def get(
@@ -509,9 +549,9 @@ class AgentCatalog:
         # they would be the catalog's own objects and editing a resolved entry
         # would change what every later ``get()`` returns.
         raw = copy.deepcopy(self._raw_agents[name])
-        budget_cfg = _parse_optional_block(raw, "turn_budget", TurnBudgetConfig)
-        retry_cfg = _parse_optional_block(raw, "model_retry", ModelRetryConfig)
-        trim_cfg = _parse_optional_block(raw, "tool_output_trim", ToolOutputTrimConfig)
+        # The blocks were validated at load into mutable models, and Pydantic
+        # hands a model instance through as-is, so each entry gets its own copy.
+        blocks = copy.deepcopy(self._optional_blocks[name])
 
         capabilities = _parse_capabilities(name, raw.get("capabilities", []))
         declared = self._declared_model_settings[name]
@@ -523,12 +563,12 @@ class AgentCatalog:
             guardrails=raw.get("guardrails", []),
             knowledge_text=_resolve_knowledge(raw.get("knowledge", []), self._knowledge),
             max_turns=raw.get("max_turns"),
-            turn_budget=budget_cfg,
+            turn_budget=blocks.turn_budget,
             error_recovery=raw.get("error_recovery", True),
             invalid_output_recovery=raw.get("invalid_output_recovery", True),
-            model_retry=retry_cfg,
+            model_retry=blocks.model_retry,
             model_timeout=raw.get("model_timeout"),
-            tool_output_trim=trim_cfg,
+            tool_output_trim=blocks.tool_output_trim,
             capabilities=capabilities,
             tool_rules=raw.get("tool_rules", {}),
             effort=declared.effort,
@@ -676,8 +716,10 @@ def load_agent_catalog(
 
     Raises:
         ValueError: When the ``defaults:`` block or an agent declares an invalid
-            ``effort``, ``verbosity`` or ``reasoning_summary``, or an agent's
-            ``hosted_tools`` names an unknown hosted tool or invalid settings.
+            ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
+            ``hosted_tools`` names an unknown hosted tool or invalid settings, or
+            an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
+            block is invalid.
     """
     try:
         import yaml

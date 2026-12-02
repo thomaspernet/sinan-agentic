@@ -1197,16 +1197,17 @@ class TestModelRetry:
         assert retry.max_retries == 3
         assert retry.retry_on == [RetryTrigger.RETRY_AFTER]
 
-    def test_rejects_an_unknown_trigger(self) -> None:
-        catalog = self._catalog(
-            {
-                "model": "fast",
-                "description": "Reads papers",
-                "model_retry": {"retry_on": ["sometimes"]},
-            }
-        )
-        with pytest.raises(ValidationError):
-            catalog.get("researcher")
+    def test_rejects_an_unknown_trigger_at_load_time(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'researcher' model_retry has an invalid 'retry_on.0'"
+        ):
+            self._catalog(
+                {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "model_retry": {"retry_on": ["sometimes"]},
+                }
+            )
 
     def test_loads_from_yaml(self, tmp_path) -> None:
         path = tmp_path / "agents.yaml"
@@ -1321,15 +1322,16 @@ class TestToolOutputTrim:
 
     def test_rejects_an_out_of_range_policy_at_load_time(self) -> None:
         """The SDK would only raise on the first model call; the catalog raises now."""
-        catalog = self._catalog(
-            {
-                "model": "fast",
-                "description": "Reads papers",
-                "tool_output_trim": {"recent_turns": 0},
-            }
-        )
-        with pytest.raises(ValidationError):
-            catalog.get("researcher")
+        with pytest.raises(
+            ValueError, match=r"Agent 'researcher' tool_output_trim has an invalid 'recent_turns'"
+        ):
+            self._catalog(
+                {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "tool_output_trim": {"recent_turns": 0},
+                }
+            )
 
     def test_loads_from_yaml(self, tmp_path) -> None:
         path = tmp_path / "agents.yaml"
@@ -1350,6 +1352,101 @@ class TestToolOutputTrim:
         assert trim.max_output_chars == 4000
         assert trim.preview_chars == 500
         assert trim.trimmable_tools == ["web_search"]
+
+
+# ---------------------------------------------------------------------------
+# Optional blocks (turn_budget, model_retry, tool_output_trim) at load
+# ---------------------------------------------------------------------------
+
+_OPTIONAL_BLOCKS = ["turn_budget", "model_retry", "tool_output_trim"]
+
+
+class TestOptionalBlocksAreValidatedAtLoad:
+    """A bad optional block fails the load, naming the agent, the block and the key."""
+
+    @staticmethod
+    def _catalog(block: str, value: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "fine": {"model": "fast", "description": "Declares nothing"},
+                "researcher": {"model": "fast", "description": "Reads papers", block: value},
+            },
+        )
+
+    @pytest.mark.parametrize("block", _OPTIONAL_BLOCKS)
+    def test_an_unknown_key_fails_the_load(self, block: str) -> None:
+        with pytest.raises(ValueError, match=rf"Agent 'researcher' {block} has an invalid 'typo'"):
+            self._catalog(block, {"typo": 1})
+
+    @pytest.mark.parametrize("block", _OPTIONAL_BLOCKS)
+    def test_a_block_that_is_not_a_mapping_fails_the_load(self, block: str) -> None:
+        with pytest.raises(
+            ValueError, match=rf"Agent 'researcher' {block} is invalid: .*dictionary"
+        ):
+            self._catalog(block, ["not", "a", "mapping"])
+
+    def test_the_failure_chains_the_validation_error(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            self._catalog("turn_budget", {"default_turns": "many"})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+        assert "'default_turns'" in str(excinfo.value)
+
+    def test_a_typo_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    turn_budget:
+                      default_turn: 10
+            """))
+        with pytest.raises(
+            ValueError, match=r"Agent 'researcher' turn_budget has an invalid 'default_turn'"
+        ):
+            load_agent_catalog(path)
+
+
+class TestResolvedOptionalBlocksAreOwned:
+    """The blocks are validated once, at load, yet every entry owns its copy."""
+
+    @staticmethod
+    def _catalog() -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "researcher": {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "turn_budget": {"default_turns": 10},
+                    "model_retry": {"retry_on": ["retry_after"]},
+                    "tool_output_trim": {"trimmable_tools": ["web_search"]},
+                }
+            },
+        )
+
+    def test_an_edit_to_a_resolved_turn_budget_is_not_visible(self) -> None:
+        catalog = self._catalog()
+
+        catalog.get("researcher").turn_budget.default_turns = 99
+
+        assert catalog.get("researcher").turn_budget.default_turns == 10
+
+    def test_an_edit_inside_a_resolved_model_retry_is_not_visible(self) -> None:
+        catalog = self._catalog()
+
+        catalog.get("researcher").model_retry.retry_on.append(RetryTrigger.PROVIDER_SUGGESTED)
+
+        assert catalog.get("researcher").model_retry.retry_on == [RetryTrigger.RETRY_AFTER]
+
+    def test_an_edit_inside_a_resolved_tool_output_trim_is_not_visible(self) -> None:
+        catalog = self._catalog()
+
+        catalog.get("researcher").tool_output_trim.trimmable_tools.append("late")
+
+        assert catalog.get("researcher").tool_output_trim.trimmable_tools == ["web_search"]
 
 
 # ---------------------------------------------------------------------------
