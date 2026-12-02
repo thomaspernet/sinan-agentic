@@ -13,7 +13,9 @@ Features:
   - Agent-level conditions: ``when: dot.path`` on the agent entry. Validated
     when the catalog loads; ``is_enabled()`` evaluates it.
   - Unknown keys: a key on an agent entry the catalog does not read fails the
-    load, naming the agent and the key, instead of being dropped.
+    load, naming the agent and the key, instead of being dropped. So does a
+    top-level key other than ``tool_groups``, ``agents``, ``mcp_servers`` and
+    ``defaults``, naming the file and the key.
   - Knowledge files: optional ``knowledge/`` directory with per-scope YAML files.
     Agents reference scopes via ``knowledge: [global, chatbot]`` in their entry.
     The list is validated and its content resolved once, when the catalog loads,
@@ -1073,6 +1075,23 @@ def _load_knowledge_dir(knowledge_dir: Path) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+class _DeclaredAgentsFile(BaseModel):
+    """The top level of ``agents.yaml``: the four blocks the catalog reads.
+
+    Each block's value is left unchecked here: :class:`AgentCatalog` validates
+    each one and names the block when it is malformed. This model guards the
+    key set, so a misspelt block (``mcp_server:``) fails rather than being
+    dropped.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_groups: Any = None
+    agents: Any = None
+    mcp_servers: Any = None
+    defaults: Any = None
+
+
 def load_agent_catalog(
     path: str | Path,
     knowledge_dir: str | Path | None = None,
@@ -1090,7 +1109,10 @@ def load_agent_catalog(
         AgentCatalog with all agent entries and pre-loaded knowledge.
 
     Raises:
-        ValueError: When the ``tool_groups`` block is not a mapping of group
+        ValueError: When the file is not a mapping, or declares a top-level key
+            other than ``tool_groups``, ``agents``, ``mcp_servers`` and
+            ``defaults`` (a misspelt ``mcp_server:``), naming the file and the
+            key; when the ``tool_groups`` block is not a mapping of group
             names to lists of tool names, when the ``agents`` block is not a
             mapping of agent names to entry mappings, when an agent is missing its
             ``model`` or ``description`` or declares an invalid ``guardrails``, ``max_turns``,
@@ -1120,7 +1142,10 @@ def load_agent_catalog(
         return AgentCatalog(tool_groups={}, raw_agents={})
 
     with open(path, encoding="utf-8") as f:
-        data: dict[str, Any] = yaml.safe_load(f) or {}
+        data = yaml.safe_load(f)
+    declared = validate_declared(
+        _DeclaredAgentsFile, f"Agents file '{path}'", {} if data is None else data
+    )
 
     knowledge: dict[str, str] = {}
     if knowledge_dir is not None:
@@ -1130,9 +1155,9 @@ def load_agent_catalog(
         knowledge = _load_knowledge_dir(kdir)
 
     return AgentCatalog(
-        tool_groups=data.get("tool_groups"),
-        raw_agents=data.get("agents"),
+        tool_groups=declared.tool_groups,
+        raw_agents=declared.agents,
         knowledge=knowledge,
-        raw_mcp_servers=data.get("mcp_servers"),
-        model_defaults=data.get("defaults"),
+        raw_mcp_servers=declared.mcp_servers,
+        model_defaults=declared.defaults,
     )
