@@ -375,6 +375,8 @@ cfg = catalog.get("chatbot", config=my_config)
 #   cfg.tools -> ["think", "search"]
 ```
 
+An agent's `tools:` list is validated when the catalog loads: each entry is a tool name, a `group:` mapping or a `tool:` mapping with an optional `when:`, and nothing else. A malformed list fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry's position — `tools: search` (a string, not a list) reads `Agent 'chatbot' has an invalid 'tools'`, a misspelt `whn:` reads `Agent 'chatbot' has an invalid 'tools.2.whn'`, and `when:` on a `group:` entry is rejected rather than ignored.
+
 ### Agent-level conditions
 
 Control entire agent registration with a `when:` clause. Use `catalog.is_enabled()` to check.

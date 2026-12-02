@@ -229,12 +229,8 @@ def test_agent_catalog_rejects_an_mcp_server_block_that_is_not_a_mapping():
         )
 
 
-def test_agent_catalog_get_mcp_server_rejects_a_resolved_tool_that_is_not_a_name():
-    """The tool lists resolve against the config, so get_mcp_server() validates them."""
-
-    class Config:
-        enabled = True
-
+def test_agent_catalog_get_mcp_server_rejects_a_conditional_tool_that_is_not_a_name():
+    """A tool list's entries are validated as declared, whether or not the config includes them."""
     catalog = AgentCatalog(
         tool_groups={},
         raw_agents={},
@@ -243,8 +239,10 @@ def test_agent_catalog_get_mcp_server_rejects_a_resolved_tool_that_is_not_a_name
         },
     )
 
-    with pytest.raises(ValueError, match="MCP server 'knowledge_graph' has an invalid 'tools.0'"):
-        catalog.get_mcp_server("knowledge_graph", config=Config())
+    with pytest.raises(
+        ValueError, match="MCP server 'knowledge_graph' has an invalid 'tools.0.tool'"
+    ):
+        catalog.get_mcp_server("knowledge_graph")
 
 
 def test_agent_catalog_get_mcp_server_rejects_a_declared_tool_that_is_not_a_name():
