@@ -7,6 +7,9 @@ Features:
   - tool_groups: reusable named tool sets, referenced via ``group: name``.
     Validated when the catalog loads: each group is a list of tool names.
   - Conditional tools: ``tool: name`` + ``when: dot.path`` (resolved against config)
+  - Tools list: an agent's ``tools:`` holds tool names, ``{group: name}`` and
+    ``{tool: name, when: dot.path}`` entries. Validated when the catalog loads;
+    ``get()`` expands the groups and evaluates the conditions.
   - Agent-level conditions: ``when: dot.path`` on the agent entry
   - Knowledge files: optional ``knowledge/`` directory with per-scope YAML files.
     Agents reference scopes via ``knowledge: [global, chatbot]`` in their entry.
@@ -26,8 +29,9 @@ Features:
     ``error_recovery``, ``invalid_output_recovery``, ``model_timeout`` and
     ``tool_rules`` on an agent. Validated when the catalog loads.
   - MCP servers: ``mcp_servers:`` blocks. Validated when the catalog loads,
-    except for their tool lists, which ``get_mcp_server()`` resolves against
-    the config it is given.
+    their ``tools:`` and ``write_tools:`` lists on the same terms as an agent's
+    ``tools:``; ``get_mcp_server()`` resolves those lists against the config it
+    is given.
 
 Usage::
 
@@ -269,35 +273,111 @@ def _parse_tool_groups(raw: dict[str, list[str]] | None) -> dict[str, list[str]]
     return validate_declared(_DeclaredToolGroups, "The 'tool_groups' block", declared).root
 
 
+class _ToolEntry(BaseModel):
+    """One entry of a declared tools list: a tool, possibly conditional, or a tool group.
+
+    Declared as a bare tool name (``search``), a ``{tool: name, when: dot.path}``
+    mapping whose ``when`` is optional, or a ``{group: name}`` mapping. Exactly one
+    of ``tool`` and ``group`` is set, and ``when`` applies to a tool only. Unknown
+    keys are rejected, so a misspelt ``when`` fails the load instead of leaving the
+    tool always included.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tool: str | None = None
+    group: str | None = None
+    when: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_a_bare_name(cls, value: Any) -> Any:
+        return {"tool": value} if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _a_tool_or_a_group(self) -> "_ToolEntry":
+        if (self.tool is None) == (self.group is None):
+            raise ValueError("an entry names either a 'tool' or a 'group'")
+        if self.group is not None and self.when is not None:
+            raise ValueError("'when' applies to a 'tool' entry, not to a 'group'")
+        return self
+
+
+class _DeclaredTools(BaseModel):
+    """The ``tools:`` list on an agent entry: the tools and tool groups it uses."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tools: list[_ToolEntry] = []
+
+
+def _parse_tools(agent_name: str, raw: dict[str, Any]) -> list[_ToolEntry]:
+    """Validate the ``tools:`` list on an agent entry and return its entries.
+
+    Each entry is one :class:`_ToolEntry` accepts. A key the agent leaves out, or
+    sets to null, declares no tool. Whether a group is declared is not checked
+    here: :func:`_resolve_tools` checks it on ``get()``.
+
+    Raises:
+        ValueError: When ``tools`` is not a list (``tools: search``), an entry is
+            neither a name nor a mapping (``tools: [5]``), or a mapping entry
+            names both or neither of ``tool`` and ``group``, puts ``when`` on a
+            group, carries a value that is not a string or a key other than
+            ``tool``, ``group`` and ``when``. The message names the agent and the
+            entry's position (``tools.0``).
+    """
+    declared = {"tools": raw["tools"]} if raw.get("tools") is not None else {}
+    return validate_declared(_DeclaredTools, f"Agent '{agent_name}'", declared).tools
+
+
+class _DeclaredServerTools(BaseModel):
+    """The ``tools:`` and ``write_tools:`` lists on an ``mcp_servers`` block."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tools: list[_ToolEntry] = []
+    write_tools: list[_ToolEntry] = []
+
+
+def _parse_server_tools(server_name: str, block: dict[str, Any]) -> _DeclaredServerTools:
+    """Validate the two tool lists on an ``mcp_servers`` block into their entries.
+
+    A key the block leaves out, or sets to null, declares no tool.
+
+    Raises:
+        ValueError: When a list or one of its entries is malformed, as
+            :func:`_parse_tools` describes. The message names the server and the
+            entry's position (``write_tools.1``).
+    """
+    declared = {
+        key: block[key] for key in _DeclaredServerTools.model_fields if block.get(key) is not None
+    }
+    return validate_declared(_DeclaredServerTools, f"MCP server '{server_name}'", declared)
+
+
 def _resolve_tools(
-    raw_tools: list[Any],
+    entries: list[_ToolEntry],
     tool_groups: dict[str, list[str]],
     config: object | None,
-) -> list[Any]:
-    """Resolve mixed tool entries into the list of tool names they stand for.
+) -> list[str]:
+    """Resolve validated tool entries into the list of tool names they stand for.
 
-    Supported entry formats:
-      - ``"tool_name"`` — included as-is
-      - ``{group: "group_name"}`` — expanded from *tool_groups*
-      - ``{tool: "tool_name", when: "dot.path"}`` — included if condition is truthy
+    A tool is included when its ``when`` condition holds against *config* (always,
+    when it declares none); a group expands to the tool names *tool_groups* holds
+    for it.
 
-    Any other entry is included as-is, as is the value a conditional entry
-    names, so the model built from the list rejects a non-name by its position
-    instead of it being dropped here.
+    Raises:
+        KeyError: When an entry names a group *tool_groups* does not hold.
     """
-    resolved: list[Any] = []
-    for item in raw_tools:
-        if isinstance(item, dict) and "group" in item:
-            group_name = item["group"]
-            if group_name not in tool_groups:
+    resolved: list[str] = []
+    for entry in entries:
+        if entry.group is not None:
+            if entry.group not in tool_groups:
                 available = ", ".join(sorted(tool_groups.keys()))
-                raise KeyError(f"Tool group '{group_name}' not found. " f"Available: {available}")
-            resolved.extend(tool_groups[group_name])
-        elif isinstance(item, dict) and "tool" in item:
-            if _check_condition(item.get("when"), config):
-                resolved.append(item["tool"])
-        else:
-            resolved.append(item)
+                raise KeyError(f"Tool group '{entry.group}' not found. " f"Available: {available}")
+            resolved.extend(tool_groups[entry.group])
+        elif entry.tool is not None and _check_condition(entry.when, config):
+            resolved.append(entry.tool)
     return resolved
 
 
@@ -608,7 +688,9 @@ class AgentCatalog:
                 does not accept, when the ``defaults:`` block or an agent
                 declares an ``effort``, ``verbosity`` or ``reasoning_summary``
                 the model does not accept, an agent's ``knowledge`` is not a
-                list of scope names, an agent's ``capabilities`` is not a list
+                list of scope names, an agent's ``tools`` is not a list of tool
+                names, ``{group: name}`` or ``{tool: name, when: dot.path}``
+                mappings, an agent's ``capabilities`` is not a list
                 of capability names or ``name``/``config`` mappings, an
                 agent's ``hosted_tools`` is not a list of hosted tool names or
                 ``name``/``config`` mappings, names an unknown hosted tool or
@@ -616,7 +698,9 @@ class AgentCatalog:
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
                 not a mapping or carries a key or value its model rejects, or an
                 ``mcp_servers`` block is not a mapping or carries a key or value
-                ``MCPServerConfig`` rejects. The message names the agent, the MCP
+                ``MCPServerConfig`` rejects, or its ``tools`` or ``write_tools`` is
+                not a list of tool names, ``{group: name}`` or
+                ``{tool: name, when: dot.path}`` mappings. The message names the agent, the MCP
                 server or the block, and the offending key or entry, so a typo
                 fails the load rather than a run. A non-name inside a group is
                 named as the group's entry (``nav.1``), not as the agent's.
@@ -641,6 +725,9 @@ class AgentCatalog:
             name: _resolve_declared_model_settings(name, raw, defaults)
             for name, raw in self._raw_agents.items()
         }
+        self._tools: dict[str, list[_ToolEntry]] = {
+            name: _parse_tools(name, raw) for name, raw in self._raw_agents.items()
+        }
         self._capabilities: dict[str, list[CapabilityRef]] = {
             name: _parse_capabilities(name, raw) for name, raw in self._raw_agents.items()
         }
@@ -651,10 +738,13 @@ class AgentCatalog:
             name: _parse_optional_blocks(name, raw) for name, raw in self._raw_agents.items()
         }
         # A server's tool lists resolve against the config ``get_mcp_server()`` is
-        # given, so the load checks everything else in each block and leaves the
-        # resolved lists to ``get_mcp_server()``.
+        # given, so the load validates them as declared and checks the rest of the
+        # block with them left empty. The block is checked first: it may not be a
+        # mapping at all.
+        self._mcp_server_tools: dict[str, _DeclaredServerTools] = {}
         for server_name, block in self._raw_mcp_servers.items():
             _validate_mcp_server(server_name, block, tools=[], write_tools=[])
+            self._mcp_server_tools[server_name] = _parse_server_tools(server_name, block)
 
     def get(
         self,
@@ -679,8 +769,6 @@ class AgentCatalog:
                 reference an unknown tool group.
             CapabilityNotFoundError: If its ``capabilities`` names a capability
                 the registry does not hold.
-            ValueError: If the resolved tools list is not a list of tool names.
-                The rest of the entry was validated when the catalog loaded.
         """
         if name not in self._raw_agents:
             available = ", ".join(sorted(self._raw_agents.keys()))
@@ -688,10 +776,8 @@ class AgentCatalog:
         # Copied on the way out for the same reason the constructor copies on the
         # way in. Pydantic rebuilds only the containers it has a declared type
         # for and stops at ``Any``: the values inside a tool rule are handed over
-        # as-is, so without these copies they would be the catalog's own objects
-        # and editing a resolved entry would change what every later ``get()``
-        # returns.
-        raw = copy.deepcopy(self._raw_agents[name])
+        # as-is, so without this copy they would be the catalog's own objects and
+        # editing a resolved entry would change what every later ``get()`` returns.
         entry_keys = copy.deepcopy(self._declared_entry_keys[name])
         # The blocks and the capability references were validated at load into
         # mutable models, and Pydantic hands a model instance through as-is — a
@@ -703,14 +789,12 @@ class AgentCatalog:
         _check_capabilities_registered(name, capabilities)
         declared = self._declared_model_settings[name]
 
-        # The tools list resolves against *config*, so it is validated here rather
-        # than at load, through the same helper the load uses for everything else.
         return validate_declared(
             AgentYamlEntry,
             f"Agent '{name}'",
             {
                 **entry_keys,
-                "tools": _resolve_tools(raw.get("tools", []), self._tool_groups, config),
+                "tools": _resolve_tools(self._tools[name], self._tool_groups, config),
                 "knowledge_text": self._knowledge_text[name],
                 "turn_budget": blocks.turn_budget,
                 "model_retry": blocks.model_retry,
@@ -760,9 +844,8 @@ class AgentCatalog:
 
         Raises:
             KeyError: If the MCP server is not defined in agents.yaml, or its
-                tool lists reference an unknown tool group.
-            ValueError: If a resolved tool list is not a list of tool names.
-                The rest of the block was validated when the catalog loaded.
+                tool lists reference an unknown tool group. The block, its tool
+                lists included, was validated when the catalog loaded.
         """
         if name not in self._raw_mcp_servers:
             available = ", ".join(sorted(self._raw_mcp_servers.keys()))
@@ -777,11 +860,12 @@ class AgentCatalog:
         # copy is what keeps the boundary correct then instead of making each new
         # field re-derive the analysis.
         block = copy.deepcopy(self._raw_mcp_servers[name])
+        declared_tools = self._mcp_server_tools[name]
         return _validate_mcp_server(
             name,
             block,
-            tools=_resolve_tools(block.get("tools", []), self._tool_groups, config),
-            write_tools=_resolve_tools(block.get("write_tools", []), self._tool_groups, config),
+            tools=_resolve_tools(declared_tools.tools, self._tool_groups, config),
+            write_tools=_resolve_tools(declared_tools.write_tools, self._tool_groups, config),
         )
 
     def list_mcp_servers(self) -> list[str]:
@@ -883,10 +967,11 @@ def load_agent_catalog(
             ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
             or ``tool_rules``, when the ``defaults:`` block or an agent declares
             an invalid ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
-            ``hosted_tools`` is malformed, names an unknown hosted tool or carries
-            invalid settings, or
+            ``tools`` list is malformed, an agent's ``hosted_tools`` is malformed,
+            names an unknown hosted tool or carries invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
-            block is invalid, or an ``mcp_servers`` block is invalid.
+            block is invalid, or an ``mcp_servers`` block, its ``tools`` and
+            ``write_tools`` lists included, is invalid.
     """
     try:
         import yaml

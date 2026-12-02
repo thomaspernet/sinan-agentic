@@ -34,6 +34,7 @@ from sinan_agentic_core.registry.agent_catalog import (
     _resolve_dot_path,
     _resolve_knowledge,
     _resolve_tools,
+    _ToolEntry,
     load_agent_catalog,
 )
 from sinan_agentic_core.registry.capability_registry import (
@@ -122,55 +123,54 @@ class TestCheckCondition:
 # ---------------------------------------------------------------------------
 
 
+def _entries(*declared: Any) -> list[_ToolEntry]:
+    return [_ToolEntry.model_validate(entry) for entry in declared]
+
+
 class TestResolveTools:
     def test_plain_strings(self):
-        assert _resolve_tools(["a", "b", "c"], {}, None) == ["a", "b", "c"]
+        assert _resolve_tools(_entries("a", "b", "c"), {}, None) == ["a", "b", "c"]
 
     def test_group_expansion(self):
         groups = {"nav": ["discover", "search", "read"]}
-        result = _resolve_tools([{"group": "nav"}, "think"], groups, None)
+        result = _resolve_tools(_entries({"group": "nav"}, "think"), groups, None)
         assert result == ["discover", "search", "read", "think"]
 
     def test_unknown_group_raises(self):
         with pytest.raises(KeyError, match="Tool group 'missing'"):
-            _resolve_tools([{"group": "missing"}], {}, None)
+            _resolve_tools(_entries({"group": "missing"}), {}, None)
 
     def test_conditional_tool_included(self):
         cfg = _make_config(**{"feature.enabled": True})
-        raw = [{"tool": "web_search", "when": "feature.enabled"}]
-        assert _resolve_tools(raw, {}, cfg) == ["web_search"]
+        entries = _entries({"tool": "web_search", "when": "feature.enabled"})
+        assert _resolve_tools(entries, {}, cfg) == ["web_search"]
 
     def test_conditional_tool_excluded(self):
         cfg = _make_config(**{"feature.enabled": False})
-        raw = [{"tool": "web_search", "when": "feature.enabled"}]
-        assert _resolve_tools(raw, {}, cfg) == []
+        entries = _entries({"tool": "web_search", "when": "feature.enabled"})
+        assert _resolve_tools(entries, {}, cfg) == []
 
     def test_conditional_without_config_excluded(self):
-        raw = [{"tool": "web_search", "when": "feature.enabled"}]
-        assert _resolve_tools(raw, {}, None) == []
+        entries = _entries({"tool": "web_search", "when": "feature.enabled"})
+        assert _resolve_tools(entries, {}, None) == []
 
     def test_conditional_without_when_included(self):
-        raw = [{"tool": "web_search"}]
-        assert _resolve_tools(raw, {}, None) == ["web_search"]
+        assert _resolve_tools(_entries({"tool": "web_search"}), {}, None) == ["web_search"]
 
     def test_mixed_entries(self):
         groups = {"reasoning": ["think", "plan"]}
         cfg = _make_config(**{"web.enabled": True, "beta.enabled": False})
-        raw = [
+        entries = _entries(
             "base_tool",
             {"group": "reasoning"},
             {"tool": "web_search", "when": "web.enabled"},
             {"tool": "beta_tool", "when": "beta.enabled"},
-        ]
-        result = _resolve_tools(raw, groups, cfg)
+        )
+        result = _resolve_tools(entries, groups, cfg)
         assert result == ["base_tool", "think", "plan", "web_search"]
 
     def test_empty_list(self):
         assert _resolve_tools([], {}, None) == []
-
-    def test_an_unrecognised_entry_is_kept_for_the_model_to_reject(self):
-        raw = ["think", 5, {"name": "web_search"}]
-        assert _resolve_tools(raw, {}, None) == ["think", 5, {"name": "web_search"}]
 
 
 # ---------------------------------------------------------------------------
@@ -1772,46 +1772,85 @@ class TestDeclaredEntryKeysAreValidatedAtLoad:
             load_agent_catalog(path)
 
 
-class TestResolvedToolsAreValidatedOnGet:
-    """The tools list resolves against the config, so get() validates it, naming the agent."""
+class TestDeclaredToolsAreValidatedAtLoad:
+    """An agent's tools list is validated when the catalog loads, naming the agent and entry."""
 
     @staticmethod
-    def _catalog(tools: list[Any]) -> AgentCatalog:
+    def _catalog(tools: Any) -> AgentCatalog:
         return AgentCatalog(
-            tool_groups={},
+            tool_groups={"nav": ["discover", "search"]},
             raw_agents={
                 "researcher": {"model": "fast", "description": "Reads papers", "tools": tools},
             },
         )
 
-    def test_a_tool_that_is_not_a_name_fails(self) -> None:
-        catalog = self._catalog(["discover", 5])
-
-        with pytest.raises(
-            ValueError,
-            match=r"Agent 'researcher' has an invalid 'tools.1': "
-            r"Input should be a valid string \(got 5\)",
-        ) as excinfo:
-            catalog.get("researcher")
+    @pytest.mark.parametrize(
+        ("tools", "message"),
+        [
+            ("search", r"has an invalid 'tools': Input should be a valid list \(got 'search'\)"),
+            (["discover", 5], r"has an invalid 'tools.1': .* \(got 5\)"),
+            (
+                [{"group": "nav", "when": "flag"}],
+                r"has an invalid 'tools.0': .*'when' applies to a 'tool' entry, not to a 'group'",
+            ),
+            (
+                [{"tool": "web_search", "whn": "flag"}],
+                r"has an invalid 'tools.0.whn': Extra inputs are not permitted \(got 'flag'\)",
+            ),
+            (
+                [{"group": ["nav"]}],
+                r"has an invalid 'tools.0.group': Input should be a valid string \(got \['nav'\]\)",
+            ),
+            (
+                [{"tool": "web_search", "when": 5}],
+                r"has an invalid 'tools.0.when': Input should be a valid string \(got 5\)",
+            ),
+            (
+                [{"tool": 42, "when": "enabled"}],
+                r"has an invalid 'tools.0.tool': Input should be a valid string \(got 42\)",
+            ),
+            ([{}], r"has an invalid 'tools.0': .*either a 'tool' or a 'group'"),
+            (
+                [{"tool": "web_search", "group": "nav"}],
+                r"has an invalid 'tools.0': .*either a 'tool' or a 'group'",
+            ),
+        ],
+    )
+    def test_a_malformed_tools_list_fails_the_load(self, tools: Any, message: str) -> None:
+        with pytest.raises(ValueError, match=rf"Agent 'researcher' {message}") as excinfo:
+            self._catalog(tools)
 
         assert isinstance(excinfo.value.__cause__, ValidationError)
 
-    def test_a_conditional_tool_resolving_to_a_non_name_fails(self) -> None:
-        catalog = self._catalog([{"tool": 42, "when": "enabled"}])
+    def test_a_null_tools_list_declares_no_tool(self) -> None:
+        assert self._catalog(None).get("researcher").tools == []
 
-        with pytest.raises(
-            ValueError,
-            match=r"Agent 'researcher' has an invalid 'tools.0': "
-            r"Input should be a valid string \(got 42\)",
-        ) as excinfo:
-            catalog.get("researcher", config=_make_config(enabled=True))
+    def test_a_conditional_tool_with_a_null_when_is_always_included(self) -> None:
+        catalog = self._catalog([{"tool": "web_search", "when": None}])
 
-        assert isinstance(excinfo.value.__cause__, ValidationError)
+        assert catalog.get("researcher").tools == ["web_search"]
 
-    def test_a_conditional_tool_left_out_by_the_config_is_not_validated(self) -> None:
-        catalog = self._catalog([{"tool": 42, "when": "enabled"}])
+    def test_every_entry_shape_resolves_on_get(self) -> None:
+        catalog = self._catalog(
+            ["think", {"group": "nav"}, {"tool": "web_search", "when": "web.enabled"}]
+        )
 
-        assert catalog.get("researcher", config=_make_config(enabled=False)).tools == []
+        entry = catalog.get("researcher", config=_make_config(**{"web.enabled": True}))
+
+        assert entry.tools == ["think", "discover", "search", "web_search"]
+
+    def test_a_malformed_tools_list_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    tools: search
+            """))
+
+        with pytest.raises(ValueError, match=r"Agent 'researcher' has an invalid 'tools'"):
+            load_agent_catalog(path)
 
 
 class TestResolvedOptionalBlocksAreOwned:

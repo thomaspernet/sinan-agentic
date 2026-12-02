@@ -375,6 +375,8 @@ cfg = catalog.get("chatbot", config=my_config)
 #   cfg.tools -> ["think", "search"]
 ```
 
+An agent's `tools:` list is validated when the catalog loads: each entry is a tool name, a `group:` mapping or a `tool:` mapping with an optional `when:`, and nothing else. A malformed list fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry's position — `tools: search` (a string, not a list) reads `Agent 'chatbot' has an invalid 'tools'`, a misspelt `whn:` reads `Agent 'chatbot' has an invalid 'tools.2.whn'`, and `when:` on a `group:` entry is rejected rather than ignored.
+
 ### Agent-level conditions
 
 Control entire agent registration with a `when:` clause. Use `catalog.is_enabled()` to check.
@@ -707,7 +709,7 @@ mcp_servers:
       - update_record
 ```
 
-`description`, `tools`, `write_tools`, `resources`, and `prompts` are the whole of a server block — the server's own name comes from the mapping key — and an unrecognized key or a wrong-shaped value there fails the catalog load with a `ValueError` naming the server and the key. A hyphenated `write-tools` therefore fails instead of exposing nothing. The `mcp:` block on a tool is gated the same way, so `exposed: true` fails rather than leaving the tool unexposed.
+`description`, `tools`, `write_tools`, `resources`, and `prompts` are the whole of a server block — the server's own name comes from the mapping key — and an unrecognized key or a wrong-shaped value there fails the catalog load with a `ValueError` naming the server and the key. A hyphenated `write-tools` therefore fails instead of exposing nothing. A server's `tools:` and `write_tools:` lists take the same entries as an agent's `tools:` and are validated at load on the same terms, so `tools: search` reads `MCP server 'my_server' has an invalid 'tools'` rather than exposing one tool per letter. The `mcp:` block on a tool is gated the same way, so `exposed: true` fails rather than leaving the tool unexposed.
 
 ### Building the server
 
