@@ -38,7 +38,7 @@ which openai-agents populates uniformly from 0.19.2 on.
 Each function accepts either ``agent_name`` (resolved via the registry)
 or a pre-built ``agent`` instance.  Use the latter when you need
 features that ``create_agent_from_registry`` does not support, such as
-dynamic instructions, structured output, or handoffs.
+dynamic instructions or structured output.
 
 Usage:
     from sinan_agentic_core.services.chat import chat, chat_with_hooks, chat_streamed
