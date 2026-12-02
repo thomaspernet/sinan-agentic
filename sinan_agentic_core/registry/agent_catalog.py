@@ -29,8 +29,9 @@ Features:
     ``error_recovery``, ``invalid_output_recovery``, ``model_timeout`` and
     ``tool_rules`` on an agent. Validated when the catalog loads.
   - MCP servers: ``mcp_servers:`` blocks. Validated when the catalog loads,
-    except for their tool lists, which ``get_mcp_server()`` resolves against
-    the config it is given.
+    their ``tools:`` and ``write_tools:`` lists on the same terms as an agent's
+    ``tools:``; ``get_mcp_server()`` resolves those lists against the config it
+    is given.
 
 Usage::
 
@@ -697,7 +698,9 @@ class AgentCatalog:
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
                 not a mapping or carries a key or value its model rejects, or an
                 ``mcp_servers`` block is not a mapping or carries a key or value
-                ``MCPServerConfig`` rejects. The message names the agent, the MCP
+                ``MCPServerConfig`` rejects, or its ``tools`` or ``write_tools`` is
+                not a list of tool names, ``{group: name}`` or
+                ``{tool: name, when: dot.path}`` mappings. The message names the agent, the MCP
                 server or the block, and the offending key or entry, so a typo
                 fails the load rather than a run. A non-name inside a group is
                 named as the group's entry (``nav.1``), not as the agent's.
@@ -735,10 +738,13 @@ class AgentCatalog:
             name: _parse_optional_blocks(name, raw) for name, raw in self._raw_agents.items()
         }
         # A server's tool lists resolve against the config ``get_mcp_server()`` is
-        # given, so the load checks everything else in each block and leaves the
-        # resolved lists to ``get_mcp_server()``.
+        # given, so the load validates them as declared and checks the rest of the
+        # block with them left empty. The block is checked first: it may not be a
+        # mapping at all.
+        self._mcp_server_tools: dict[str, _DeclaredServerTools] = {}
         for server_name, block in self._raw_mcp_servers.items():
             _validate_mcp_server(server_name, block, tools=[], write_tools=[])
+            self._mcp_server_tools[server_name] = _parse_server_tools(server_name, block)
 
     def get(
         self,
@@ -838,10 +844,8 @@ class AgentCatalog:
 
         Raises:
             KeyError: If the MCP server is not defined in agents.yaml, or its
-                tool lists reference an unknown tool group.
-            ValueError: If a tool list is not a list of tool names,
-                ``{group: name}`` or ``{tool: name, when: dot.path}`` mappings.
-                The rest of the block was validated when the catalog loaded.
+                tool lists reference an unknown tool group. The block, its tool
+                lists included, was validated when the catalog loaded.
         """
         if name not in self._raw_mcp_servers:
             available = ", ".join(sorted(self._raw_mcp_servers.keys()))
@@ -856,7 +860,7 @@ class AgentCatalog:
         # copy is what keeps the boundary correct then instead of making each new
         # field re-derive the analysis.
         block = copy.deepcopy(self._raw_mcp_servers[name])
-        declared_tools = _parse_server_tools(name, block)
+        declared_tools = self._mcp_server_tools[name]
         return _validate_mcp_server(
             name,
             block,
@@ -966,7 +970,8 @@ def load_agent_catalog(
             ``tools`` list is malformed, an agent's ``hosted_tools`` is malformed,
             names an unknown hosted tool or carries invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
-            block is invalid, or an ``mcp_servers`` block is invalid.
+            block is invalid, or an ``mcp_servers`` block, its ``tools`` and
+            ``write_tools`` lists included, is invalid.
     """
     try:
         import yaml
