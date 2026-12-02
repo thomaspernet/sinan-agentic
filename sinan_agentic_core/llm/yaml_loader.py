@@ -30,7 +30,9 @@ def load_llm_provider_config(
 
     Args:
         path: Path to a YAML file. The file must contain a top-level mapping
-            with a *section* key holding the provider config.
+            with a *section* key holding the provider config. An empty or
+            null file reads as an empty mapping, so it reports the missing
+            section.
         section: Top-level key under which the provider config lives.
             Defaults to ``"llm"``.
 
@@ -39,6 +41,7 @@ def load_llm_provider_config(
         FileNotFoundError: If *path* does not exist.
         KeyError: If the section is missing or an interpolated environment
             variable is not set.
+        TypeError: If the file's top level or the section is not a mapping.
         pydantic.ValidationError: If the config does not match a supported
             provider shape.
     """
@@ -55,7 +58,13 @@ def load_llm_provider_config(
         raise FileNotFoundError(f"LLM provider config not found at {path}")
 
     with open(path, encoding="utf-8") as f:
-        data: dict[str, Any] = yaml.safe_load(f) or {}
+        loaded = yaml.safe_load(f)
+    data = {} if loaded is None else loaded
+    if not isinstance(data, dict):
+        raise TypeError(
+            f"LLM provider config {path} must be a mapping at its top level, got "
+            f"{type(data).__name__}."
+        )
 
     if section not in data:
         raise KeyError(
