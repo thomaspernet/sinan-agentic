@@ -1,9 +1,11 @@
 """Tests for MCP extensions to ToolCatalog and AgentCatalog."""
 
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
-from sinan_agentic_core.registry.agent_catalog import AgentCatalog
+from sinan_agentic_core.registry.agent_catalog import AgentCatalog, load_agent_catalog
 from sinan_agentic_core.registry.tool_catalog import ToolCatalog
 
 # ---------------------------------------------------------------------------
@@ -229,34 +231,89 @@ def test_agent_catalog_rejects_an_mcp_server_block_that_is_not_a_mapping():
         )
 
 
-def test_agent_catalog_get_mcp_server_rejects_a_conditional_tool_that_is_not_a_name():
-    """A tool list's entries are validated as declared, whether or not the config includes them."""
+@pytest.mark.parametrize("key", ["tools", "write_tools"])
+@pytest.mark.parametrize(
+    ("declared", "message"),
+    [
+        ("search", r"has an invalid '{key}': Input should be a valid list \(got 'search'\)"),
+        (["save", 5], r"has an invalid '{key}.1': .* \(got 5\)"),
+        (
+            [{"group": "nav", "when": "flag"}],
+            r"has an invalid '{key}.0': .*'when' applies to a 'tool' entry, not to a 'group'",
+        ),
+        (
+            [{"tool": "save", "whn": "flag"}],
+            r"has an invalid '{key}.0.whn': Extra inputs are not permitted \(got 'flag'\)",
+        ),
+        (
+            [{"group": ["nav"]}],
+            r"has an invalid '{key}.0.group': Input should be a valid string \(got \['nav'\]\)",
+        ),
+        (
+            [{"tool": 42, "when": "enabled"}],
+            r"has an invalid '{key}.0.tool': Input should be a valid string \(got 42\)",
+        ),
+        ([{}], r"has an invalid '{key}.0': .*either a 'tool' or a 'group'"),
+    ],
+)
+def test_agent_catalog_rejects_a_malformed_mcp_server_tool_list_at_load(
+    key: str, declared: Any, message: str
+) -> None:
+    """Both tool lists are validated as declared when the catalog loads, before any config."""
+    with pytest.raises(
+        ValueError, match=rf"MCP server 'knowledge_graph' {message.format(key=key)}"
+    ) as excinfo:
+        AgentCatalog(
+            tool_groups={"nav": ["discover", "search"]},
+            raw_agents={},
+            raw_mcp_servers={"knowledge_graph": {key: declared}},
+        )
+
+    assert isinstance(excinfo.value.__cause__, ValidationError)
+
+
+def test_agent_catalog_get_mcp_server_null_tool_lists_declare_no_tool():
+    """A tool list set to null declares no tool, as one left out does."""
+    catalog = AgentCatalog(
+        tool_groups={},
+        raw_agents={},
+        raw_mcp_servers={"knowledge_graph": {"tools": None, "write_tools": None}},
+    )
+
+    config = catalog.get_mcp_server("knowledge_graph")
+
+    assert config.tools == []
+    assert config.write_tools == []
+
+
+def test_agent_catalog_get_mcp_server_evaluates_conditional_tools_against_the_config():
+    """The entries validated at load still resolve against the config get_mcp_server() is given."""
+
+    class Config:
+        writes_enabled = True
+
     catalog = AgentCatalog(
         tool_groups={},
         raw_agents={},
         raw_mcp_servers={
-            "knowledge_graph": {"tools": [{"tool": 42, "when": "enabled"}]},
+            "knowledge_graph": {
+                "tools": ["discover"],
+                "write_tools": [{"tool": "create_page", "when": "writes_enabled"}],
+            },
         },
     )
 
-    with pytest.raises(
-        ValueError, match="MCP server 'knowledge_graph' has an invalid 'tools.0.tool'"
-    ):
-        catalog.get_mcp_server("knowledge_graph")
+    assert catalog.get_mcp_server("knowledge_graph").write_tools == []
+    assert catalog.get_mcp_server("knowledge_graph", config=Config()).write_tools == ["create_page"]
 
 
-def test_agent_catalog_get_mcp_server_rejects_a_declared_tool_that_is_not_a_name():
-    """A non-name entry is not dropped by resolution: it fails, naming the list and position."""
-    catalog = AgentCatalog(
-        tool_groups={},
-        raw_agents={},
-        raw_mcp_servers={"knowledge_graph": {"write_tools": ["save", 5]}},
-    )
+def test_load_agent_catalog_rejects_a_string_mcp_server_tool_list(tmp_path):
+    """`tools: search` fails load_agent_catalog() instead of exposing one tool per letter."""
+    path = tmp_path / "agents.yaml"
+    path.write_text("agents: {}\nmcp_servers:\n  knowledge_graph:\n    tools: search\n")
 
-    with pytest.raises(
-        ValueError, match="MCP server 'knowledge_graph' has an invalid 'write_tools.1'"
-    ):
-        catalog.get_mcp_server("knowledge_graph")
+    with pytest.raises(ValueError, match=r"MCP server 'knowledge_graph' has an invalid 'tools'"):
+        load_agent_catalog(path)
 
 
 def test_agent_catalog_get_mcp_server_ignores_a_late_edit_to_the_callers_block():

@@ -709,7 +709,7 @@ mcp_servers:
       - update_record
 ```
 
-`description`, `tools`, `write_tools`, `resources`, and `prompts` are the whole of a server block — the server's own name comes from the mapping key — and an unrecognized key or a wrong-shaped value there fails the catalog load with a `ValueError` naming the server and the key. A hyphenated `write-tools` therefore fails instead of exposing nothing. The `mcp:` block on a tool is gated the same way, so `exposed: true` fails rather than leaving the tool unexposed.
+`description`, `tools`, `write_tools`, `resources`, and `prompts` are the whole of a server block — the server's own name comes from the mapping key — and an unrecognized key or a wrong-shaped value there fails the catalog load with a `ValueError` naming the server and the key. A hyphenated `write-tools` therefore fails instead of exposing nothing. A server's `tools:` and `write_tools:` lists take the same entries as an agent's `tools:` and are validated at load on the same terms, so `tools: search` reads `MCP server 'my_server' has an invalid 'tools'` rather than exposing one tool per letter. The `mcp:` block on a tool is gated the same way, so `exposed: true` fails rather than leaving the tool unexposed.
 
 ### Building the server
 
