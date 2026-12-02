@@ -8,6 +8,7 @@ from agents import Agent
 
 from ..core.capabilities import Capability
 from ..core.model_retry import ModelRetryConfig
+from ..core.model_settings import ReasoningEffort, ReasoningSummary, Verbosity
 from ..core.tool_output_trim import ToolOutputTrimConfig
 
 
@@ -47,6 +48,12 @@ class AgentDefinition:
     # unless declared — the SDK leaves a call unbounded, and a bound short
     # enough to cut a slow-but-healthy response is worse than none.
     model_timeout: float | None = None
+    # How hard the model reasons, how long it answers, and whether it narrates
+    # its thinking. Each is unset unless declared — the SDK default applies —
+    # and settings the application supplies still win field by field.
+    effort: ReasoningEffort | None = None
+    verbosity: Verbosity | None = None
+    reasoning_summary: ReasoningSummary | None = None
     # Shrink oversized tool outputs from older turns before each model call, so
     # the run overflows less often. Off unless declared — trimming removes
     # content the model would otherwise have seen.

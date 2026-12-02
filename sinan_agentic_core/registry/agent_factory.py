@@ -40,10 +40,12 @@ def create_agent_from_registry(
     the ToolRegistry and its guardrail references through the GuardrailRegistry,
     and returns a fully configured Agent. Each guardrail lands in the SDK slot
     its category maps to: ``input`` and ``output`` on the agent, ``tool_input``
-    on the agent's local function tools. A declared ``model_retry`` policy and a
-    declared ``model_timeout`` both ride on the agent's model settings, so
-    transient model-API failures retry inside the SDK instead of failing the run
-    and no single attempt hangs past the declared bound.
+    on the agent's local function tools. A declared ``model_retry`` policy, a
+    declared ``model_timeout`` and a declared ``effort``, ``verbosity`` and
+    ``reasoning_summary`` all ride on the agent's model settings, so transient
+    model-API failures retry inside the SDK instead of failing the run, no
+    single attempt hangs past the declared bound, and the model reasons and
+    answers as declared.
 
     NOTE: run-level settings are not wired here — they belong to the run, not
     the agent, so a caller driving ``Runner`` themselves passes them in.
@@ -125,6 +127,9 @@ def create_agent_from_registry(
     model_settings = apply_declared_model_settings(
         model_retry=agent_def.model_retry,
         model_timeout=agent_def.model_timeout,
+        effort=agent_def.effort,
+        verbosity=agent_def.verbosity,
+        reasoning_summary=agent_def.reasoning_summary,
     )
     if model_settings is not None:
         agent_kwargs["model_settings"] = model_settings

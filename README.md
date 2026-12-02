@@ -28,6 +28,7 @@ A framework for building AI agents using the OpenAI Agents SDK. Fork this reposi
 - **Structured Agent-as-Tool** - Typed input schemas and structured error handling for sub-agent calls
 - **Model Retry Policies** - Declare `model_retry` on an agent and transient model-API failures retry inside the SDK instead of failing the run
 - **Model Call Timeout** - Declare `model_timeout` on an agent and no single model-call attempt hangs past the declared number of seconds
+- **Reasoning Effort, Verbosity and Reasoning Summary** - Declare `effort`, `verbosity` and `reasoning_summary` on an agent, or once for every agent in a `defaults:` block, and change effort or verbosity for a single run without restating the rest
 - **Tool Output Trimming** - Declare `tool_output_trim` on an agent and oversized tool outputs from older turns shrink before each model call, so the run overflows less often
 - **Capabilities** - Pluggable agent behaviors (turn budgets, error recovery, tool tracing, custom hooks) - write a `Capability` subclass and attach it to an `AgentDefinition`. See [`documentation/project/capabilities.md`](documentation/project/capabilities.md).
 - **MCP Server** - Expose registered tools as an MCP server (stdio or HTTP) with zero description duplication - all metadata comes from `tools.yaml`
@@ -105,20 +106,23 @@ async for event in chat_streamed("What's the weather?", "weather_assistant", ses
 
 A reasoning model can narrate its own thinking, and the token-streaming paths —
 `chat_streamed()` and `BaseAgentRunner.execute(streaming=True)` — forward that
-narration as it is written. Ask for it on the agent's `model_settings`; nothing
-else is needed, and an agent that does not ask for it behaves exactly as before.
+narration as it is written. Ask for it by declaring `reasoning_summary` on the
+agent (see [Reasoning Effort, Verbosity and Reasoning Summary](#reasoning-effort-verbosity-and-reasoning-summary));
+nothing else is needed, and an agent that does not ask for it behaves exactly as
+before.
+
+```yaml
+# agents.yaml
+agents:
+  analyst:
+    model: gpt-5
+    description: Explains what moved the numbers
+    effort: medium
+    reasoning_summary: auto
+```
 
 ```python
-from agents import Agent, ModelSettings
-from openai.types.shared import Reasoning
-
-agent = Agent(
-    name="analyst",
-    model="gpt-5",
-    model_settings=ModelSettings(reasoning=Reasoning(effort="medium", summary="auto")),
-)
-
-async for event in chat_streamed("Why did revenue drop?", agent=agent, session=session):
+async for event in chat_streamed("Why did revenue drop?", agent_name="analyst", session=session):
     if event["event"] == "reasoning_delta":
         print(event["data"]["delta"], end="", flush=True)   # a thought, as it is written
     elif event["event"] == "reasoning_part_done":
@@ -140,7 +144,7 @@ guarantee `answer` gives for the response text, so a consumer that dropped a
 fragment still ends up with exactly what was said.
 
 The model decides how much to narrate, and how much arrives varies with the
-model and its `effort` setting. A turn it had nothing to say about produces no
+model and its `effort`. A turn it had nothing to say about produces no
 reasoning events at all — normal, rather than a dropped event, so a consumer
 must render that case. What arrives is the model's own summary of its thinking,
 not its raw internal tokens.
@@ -1206,6 +1210,76 @@ When the deadline passes the run fails with the SDK's `ModelTimeoutError`, which
 Timing out is not one of the failures `execute(fallback_on_overflow=True)` rescues: the rescue is another model call, bounded by the same number of seconds, so a provider slow enough to trip the bound trips it again. The rescue call is bounded — it goes straight to the OpenAI client, which gets the declared timeout as its own per-request limit.
 
 Both agent-building paths attach the bound the same way: `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`. Settings supplied by the caller still win field by field, so an explicit `timeout` on a `model_settings` override replaces the declared one.
+
+## Reasoning Effort, Verbosity and Reasoning Summary
+
+Three settings shape how a reasoning model answers, and an agent declares them in `agents.yaml`:
+
+| Key | Values | Sets |
+|-----|--------|------|
+| `effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | How hard the model reasons (`Reasoning.effort`). The accepted levels are the ones the installed `openai` client defines. |
+| `verbosity` | `low`, `medium`, `high` | How long the model's answer is (`ModelSettings.verbosity`). |
+| `reasoning_summary` | `auto`, `concise`, `detailed` | Whether the model narrates its thinking (`Reasoning.summary`). The [reasoning stream events](#streaming-the-models-reasoning) depend on it. |
+
+A top-level `defaults:` block covers every agent that declares none of its own. An agent's own key wins over the default; a key it leaves out (or sets to `null`) inherits it.
+
+```yaml
+# agents.yaml
+defaults:
+  effort: low
+  verbosity: low
+  reasoning_summary: auto
+
+agents:
+  extraction_agent_deep:
+    model: fast
+    description: Extracts entities thoroughly
+    effort: medium            # verbosity and reasoning_summary come from defaults
+```
+
+An invalid value — `effort: hihg`, or an unknown key in `defaults:` — fails `load_agent_catalog()` with a `ValueError` naming the agent (or the block) and the key, rather than failing a run later. `catalog.get()` returns the effective values, so registering the agent is a matter of passing them on:
+
+```python
+from sinan_agentic_core import AgentDefinition, register_agent
+
+cfg = catalog.get("extraction_agent_deep")
+register_agent(AgentDefinition(
+    name="extraction_agent_deep",
+    model=cfg.model,
+    description=cfg.description,
+    instructions=build_extraction_instructions,
+    effort=cfg.effort,                        # "medium"
+    verbosity=cfg.verbosity,                  # "low", from defaults
+    reasoning_summary=cfg.reasoning_summary,  # "auto", from defaults
+))
+```
+
+Like `model_retry` and `model_timeout`, the three ride on the agent's model settings, so they reach every execution path — `execute()` in all three modes, `run_agent()`, handoffs, `as_tool()` sub-agents, and an agent resolved by name in the chat functions — through both agent-building paths, `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`. An agent that declares none of them, with no `defaults:` block, builds exactly the settings it did before: no `reasoning`, no `verbosity`.
+
+### Precedence
+
+Most specific wins, field by field:
+
+1. the file's `defaults:` block;
+2. the agent's own keys;
+3. settings the application supplies itself — `model_settings_fn` or `model_settings_override`;
+4. the per-run `effort` / `verbosity` arguments.
+
+Each layer replaces only the fields it sets, `reasoning` included: an application that supplies `ModelSettings(temperature=0.2)` keeps the declared effort and verbosity beside its temperature, and one that supplies `Reasoning(effort="high")` keeps the declared `reasoning_summary`.
+
+### Changing effort or verbosity for one run
+
+For a turn where the user picks how hard the model thinks or how long it answers, pass `effort` or `verbosity` to the run instead of rebuilding the agent's `ModelSettings`. Only the named field changes; the declared reasoning summary, retry policy and timeout stay in place.
+
+```python
+answer = await runner.execute("analyst", ctx, session, input_text=question, effort="high")
+
+result = await chat(question, agent_name="analyst", session=session, verbosity="high")
+```
+
+`BaseAgentRunner.execute()` (all three modes) and `create_agent()` accept both, as do `chat()`, `chat_with_hooks()` and `chat_streamed()` — for a pre-built agent too, which is cloned rather than mutated. The choice applies to the agent being run; sub-agents and handoffs keep their own declarations.
+
+The overflow-fallback rescue call goes straight to the OpenAI client instead of through the SDK, so it receives the effective effort and verbosity as the `reasoning_effort` and `verbosity` request parameters. Chat Completions has no reasoning-summary parameter, so the rescue call carries none.
 
 ## Tool Output Trimming
 

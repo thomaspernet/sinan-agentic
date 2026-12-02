@@ -8,12 +8,14 @@ import pytest
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    ModelSettings,
     ToolGuardrailFunctionOutput,
     function_tool,
     input_guardrail,
     output_guardrail,
     tool_input_guardrail,
 )
+from openai.types.shared import Reasoning
 
 from sinan_agentic_core.core.capabilities import Capability
 from sinan_agentic_core.core.model_retry import ModelRetryConfig
@@ -1276,3 +1278,47 @@ class TestAgentFactoryRunLevelSettings:
 
         assert agent.output_type is None
         assert build_error_handlers(agent) is None
+
+
+# -- AgentFactory effort / verbosity / reasoning summary wiring ---------------
+
+
+@pytest.fixture
+def factory_declared():
+    """Global registry carrying one agent declaring how it thinks and one declaring nothing."""
+    from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+    get_agent_registry().register(
+        AgentDefinition(
+            name="_fd_declared_agent",
+            description="declares how it thinks",
+            instructions="You think as declared",
+            effort="medium",
+            verbosity="low",
+            reasoning_summary="auto",
+        )
+    )
+    get_agent_registry().register(
+        AgentDefinition(
+            name="_fd_plain_agent",
+            description="plain",
+            instructions="You are plain",
+        )
+    )
+
+
+class TestAgentFactoryDeclaredReasoningAndVerbosity:
+    def test_each_declared_value_rides_on_the_agent_model_settings(self, factory_declared):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+
+        agent = create_agent_from_registry("_fd_declared_agent")
+
+        assert agent.model_settings.reasoning == Reasoning(effort="medium", summary="auto")
+        assert agent.model_settings.verbosity == "low"
+
+    def test_an_agent_declaring_nothing_keeps_the_sdk_default_settings(self, factory_declared):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+
+        agent = create_agent_from_registry("_fd_plain_agent")
+
+        assert agent.model_settings == ModelSettings()

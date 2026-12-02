@@ -43,8 +43,11 @@ from .errors import structured_tool_error
 from .model_retry import build_model_retry_settings
 from .model_settings import (
     PROMPT_CACHE_KEY_FIELD,
+    ReasoningEffort,
+    Verbosity,
     apply_declared_model_settings,
     apply_prompt_cache_key,
+    apply_run_model_settings,
 )
 from .output_recovery import (
     build_output_schema,
@@ -110,8 +113,8 @@ class BaseAgentRunner:
         # per summary part. The streamed path delivers this as events while the
         # run is happening; the non-streaming paths hand back only
         # ``final_output``, so this is where their reasoning survives. Rebuilt
-        # from scratch by every run, and empty unless the caller asked for a
-        # summary via ``model_settings``.
+        # from scratch by every run, and empty unless the agent asked for a
+        # summary — a declared ``reasoning_summary`` or ``model_settings``.
         self.last_reasoning: list[str] = []
 
         self.tool_map = self.tool_registry.get_all_functions()
@@ -165,18 +168,30 @@ class BaseAgentRunner:
         model_settings_override: ModelSettings | None = None,
         capabilities: list[Capability] | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Agent:
         """Create an agent instance with proper tools and configuration.
+
+        The agent's model settings are layered, most specific last: what the
+        agent declares (``effort``, ``verbosity``, ``reasoning_summary``,
+        ``model_retry``, ``model_timeout``), then what the application supplies
+        (``model_settings_fn`` or *model_settings_override*) field by field, then
+        this call's own *effort* and *verbosity*.
 
         Args:
             agent_name: Name of registered agent to create
             context: Context for dynamic instruction generation
             model_override: If set, replaces the agent definition's model.
             model_settings_override: If set, replaces the computed model settings.
+                Declared settings still apply beneath it, field by field.
             capabilities: Cloned per-run capabilities to expose tools from.
                 If None, falls back to ``agent_def.capabilities`` (no clone).
             prompt_cache_key: Prompt-cache shard this agent's model calls route
                 to. Left off, the provider shards by whatever the SDK generates.
+            effort: Reasoning effort for this agent only, replacing whatever it
+                declared or was supplied. Sub-agents and handoffs keep their own.
+            verbosity: Answer length for this agent only, on the same terms.
 
         Returns:
             Configured Agent instance
@@ -210,6 +225,12 @@ class BaseAgentRunner:
             model_settings,
             model_retry=agent_def.model_retry,
             model_timeout=agent_def.model_timeout,
+            effort=agent_def.effort,
+            verbosity=agent_def.verbosity,
+            reasoning_summary=agent_def.reasoning_summary,
+        )
+        model_settings = apply_run_model_settings(
+            model_settings, effort=effort, verbosity=verbosity
         )
         model_settings = apply_prompt_cache_key(model_settings, prompt_cache_key)
 
@@ -258,6 +279,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run an agent and return its final_output directly.
 
@@ -293,6 +316,13 @@ class BaseAgentRunner:
                 provider's cached prefix only when they share a key. Left off,
                 the provider shards by whatever the SDK generates — which is
                 nothing at all for an Azure client.
+            effort: Reasoning effort for this run, replacing the one the agent
+                declared or the application supplied. Every other setting —
+                verbosity, reasoning summary, retry, timeout — stays as it was.
+                Applies to the agent being run; sub-agents and handoffs keep
+                their own declarations.
+            verbosity: Answer length for this run, on the same terms as
+                *effort*.
 
         Returns:
             Agent's final_output (dataclass, dict, or string)
@@ -333,6 +363,8 @@ class BaseAgentRunner:
                 model_override=model_override,
                 model_settings_override=model_settings_override,
                 prompt_cache_key=prompt_cache_key,
+                effort=effort,
+                verbosity=verbosity,
             )
         elif fallback_on_overflow:
             return await self._execute_with_fallback(
@@ -346,6 +378,8 @@ class BaseAgentRunner:
                 model_override=model_override,
                 model_settings_override=model_settings_override,
                 prompt_cache_key=prompt_cache_key,
+                effort=effort,
+                verbosity=verbosity,
             )
         else:
             return await self._execute_basic(
@@ -358,6 +392,8 @@ class BaseAgentRunner:
                 model_override=model_override,
                 model_settings_override=model_settings_override,
                 prompt_cache_key=prompt_cache_key,
+                effort=effort,
+                verbosity=verbosity,
             )
 
     async def _execute_basic(
@@ -371,6 +407,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run agent via Runner.run() and return final_output."""
         capabilities = capabilities or []
@@ -382,6 +420,8 @@ class BaseAgentRunner:
             model_settings_override=model_settings_override,
             capabilities=capabilities,
             prompt_cache_key=prompt_cache_key,
+            effort=effort,
+            verbosity=verbosity,
         )
 
         logger.info(f"Running agent: {agent_name}")
@@ -425,6 +465,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run agent with automatic fallback on context overflow.
 
@@ -447,6 +489,8 @@ class BaseAgentRunner:
             model_settings_override=model_settings_override,
             capabilities=capabilities,
             prompt_cache_key=prompt_cache_key,
+            effort=effort,
+            verbosity=verbosity,
         )
 
         collecting = _CollectingSessionWrapper(session)
@@ -554,6 +598,16 @@ class BaseAgentRunner:
             # the one model call of the run routed to a different cache shard.
             if prompt_cache_key is not None:
                 kwargs[PROMPT_CACHE_KEY_FIELD] = prompt_cache_key
+            # NOTE: effort and verbosity reach every other branch through the
+            # agent's ModelSettings. This branch bypasses the SDK, so it reads
+            # them off the built agent — declared, supplied and per-run choices
+            # already layered — and names the chat.completions parameters
+            # directly. A reasoning summary has no chat.completions counterpart.
+            reasoning = agent.model_settings.reasoning
+            if reasoning is not None and reasoning.effort is not None:
+                kwargs["reasoning_effort"] = reasoning.effort
+            if agent.model_settings.verbosity is not None:
+                kwargs["verbosity"] = agent.model_settings.verbosity
             if output_schema is not None:
                 kwargs["response_format"] = {
                     "type": "json_schema",
@@ -608,6 +662,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run agent with token-level streaming via Runner.run_streamed().
 
@@ -628,9 +684,9 @@ class BaseAgentRunner:
             {"event": "answer",             "data": {...}}
 
         The reasoning events carry what the model says about its own thinking,
-        and only appear when the caller asked for it — ``model_settings`` reaches
-        the agent untouched, so ``Reasoning(summary="auto")`` on a reasoning
-        model is what turns them on. A summary arrives in parts, one thought per
+        and only appear when the agent asked for it — a declared
+        ``reasoning_summary``, or ``Reasoning(summary="auto")`` in the settings
+        the application supplies, is what turns them on for a reasoning model. A summary arrives in parts, one thought per
         part: ``index`` is the part a delta belongs to, and the
         ``reasoning_part_added`` / ``reasoning_part_done`` pair brackets it, so a
         consumer rendering a step log knows where one thought ends and the next
@@ -655,6 +711,8 @@ class BaseAgentRunner:
             model_settings_override=model_settings_override,
             capabilities=capabilities,
             prompt_cache_key=prompt_cache_key,
+            effort=effort,
+            verbosity=verbosity,
         )
 
         if input_text:
