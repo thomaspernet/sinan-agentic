@@ -41,7 +41,7 @@ classifiers = [
 # ceiling is the major this package is written and tested against; raising it
 # is a deliberate change, made against a suite that runs on the new major.
 dependencies = [
-    "openai-agents>=0.21.1,<0.24",  # OpenAI Agents SDK — >=0.21.1 carries ModelSettings.timeout
+    "openai-agents>=0.21.1,<0.27",  # OpenAI Agents SDK — >=0.21.1 carries ModelSettings.timeout
     # The three ranges below match the ones openai-agents declares for itself.
     # They are shared dependencies: resolving openai-agents already forces them
     # on every consumer, so a wider range here would only describe a combination
@@ -52,13 +52,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The SDK admits ``mcp>=1.19.0,<3``, but ``mcp/server_builder.py`` builds on
+# The SDK admits ``mcp>=1.30.0,<3``, but ``mcp/server_builder.py`` builds on
 # ``FastMCP`` from ``mcp.server.fastmcp``, which MCP SDK v2 removed in favour of
 # ``mcp.server.mcpserver``. Until the builder targets that API the extra
 # declares the major it actually supports, so a consumer resolving today gets a
 # working server instead of an ImportError.
 mcp = [
-    "mcp>=1.19.0,<2",
+    "mcp>=1.30.0,<2",
 ]
 dev = [
     "pytest>=7.0",
@@ -67,7 +67,7 @@ dev = [
     "black>=23.0",
     "ruff>=0.1.0",
     "mypy>=1.0",
-    "mcp>=1.19.0,<2",
+    "mcp>=1.30.0,<2",
     "types-PyYAML>=6.0",
     # Run by ``tests/test_release_version.py`` to read the version a tag yields.
     "setuptools-scm>=8",
