@@ -1698,6 +1698,7 @@ sinan_agentic_core/
 │   ├── agent_catalog.py        # YAML-driven agent catalog + MCP server definitions
 │   ├── agent_registry.py       # AgentDefinition + registry
 │   ├── agent_factory.py        # create_agent_from_registry()
+│   ├── agent_instructions.py   # callable instructions resolved against the AgentDefinition
 │   ├── capability_registry.py  # @register_capability + named capability factories
 │   ├── declared_config.py      # validate_declared(): shared validation of declared YAML config
 │   ├── hosted_tools.py         # hosted tools declarable in agents.yaml (code interpreter)

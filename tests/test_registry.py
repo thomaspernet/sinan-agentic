@@ -1015,6 +1015,55 @@ class TestAgentFactory:
         agent = create_agent_from_registry("_override_agent", model_override="gpt-4o")
         assert agent.model == "gpt-4o"
 
+    async def test_instruction_builder_reads_the_definitions_knowledge(self):
+        from agents import RunContextWrapper
+
+        from sinan_agentic_core.instructions import InstructionBuilder
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        class KnowledgeBuilder(InstructionBuilder):
+            def persona(self):
+                return "You are a catalog agent."
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_knowledge_agent",
+                description="test",
+                instructions=KnowledgeBuilder.callable(),
+                knowledge_text="Orders ship within two days.",
+            )
+        )
+
+        agent = create_agent_from_registry("_knowledge_agent")
+        prompt = await agent.get_system_prompt(RunContextWrapper(None))
+
+        assert prompt == "You are a catalog agent.\n\nOrders ship within two days."
+
+    async def test_async_callable_instructions_resolve_against_the_definition(self):
+        from agents import RunContextWrapper
+
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        async def build(ctx, agent_def):
+            return f"Knowledge: {agent_def.knowledge_text}"
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_async_instructions_agent",
+                description="test",
+                instructions=build,
+                knowledge_text="declared in agents.yaml",
+            )
+        )
+
+        agent = create_agent_from_registry("_async_instructions_agent")
+
+        assert await agent.get_system_prompt(RunContextWrapper(None)) == (
+            "Knowledge: declared in agents.yaml"
+        )
+
     def test_hosted_tools_reach_the_agent(self):
         from agents import CodeInterpreterTool
 
