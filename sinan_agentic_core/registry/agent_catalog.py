@@ -1059,9 +1059,10 @@ def _load_knowledge_dir(knowledge_dir: Path) -> dict[str, str]:
     knowledge: dict[str, str] = {}
     for yaml_file in sorted(knowledge_dir.glob("*.yaml")):
         with open(yaml_file, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            data = yaml.safe_load(f)
         owner = f"Knowledge file '{yaml_file.stem}'"
-        content = validate_declared(_DeclaredKnowledgeFile, owner, data).content
+        declared = {} if data is None else data
+        content = validate_declared(_DeclaredKnowledgeFile, owner, declared).content
         if content:
             knowledge[yaml_file.stem] = content
     return knowledge

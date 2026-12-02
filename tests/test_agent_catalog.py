@@ -667,6 +667,17 @@ class TestLoadKnowledgeDir:
 
         assert isinstance(excinfo.value.__cause__, ValidationError)
 
+    def test_a_falsy_file_that_is_not_a_mapping_fails(self, tmp_path):
+        (tmp_path / "global.yaml").write_text("false\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"Knowledge file 'global' is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            _load_knowledge_dir(tmp_path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
     def test_a_content_that_is_not_a_string_fails(self, tmp_path):
         (tmp_path / "global.yaml").write_text("content: [Graph model.]\n")
 
