@@ -937,7 +937,7 @@ Sub-agent failures automatically return structured JSON instead of generic error
 }
 ```
 
-This is handled by `structured_tool_error()`, which is automatically wired into all agent-as-tool calls via `BaseAgentRunner`. The hint is picked from the failure's *type* first — `classify_run_error()` maps the exception onto a `RunErrorKind` — and only falls back to the message for the `ValueError`s this framework's own tools raise:
+This is handled by `structured_tool_error()`, which is automatically wired into all agent-as-tool calls, whichever path builds the parent agent. The hint is picked from the failure's *type* first — `classify_run_error()` maps the exception onto a `RunErrorKind` — and only falls back to the message for the `ValueError`s this framework's own tools raise:
 
 | Failure | Retry hint |
 |---------|------------|
@@ -955,10 +955,13 @@ Keying off the class rather than the wording means an upstream release that rewo
 
 ### How it works
 
-`BaseAgentRunner._build_tools()` automatically:
-1. Passes `as_tool_parameters` to `agent.as_tool(parameters=...)` when defined
-2. Passes `structured_tool_error` as `failure_error_function` for all agent-as-tool calls
-3. If `as_tool_turn_budget` is set, wires up the sub-agent's own hooks and steering (see [Turn budget for sub-agents](#turn-budget-for-sub-agents-agent-as-tool))
+A registered agent named in another agent's `tools` is wrapped with `as_tool()` by both agent-building paths, `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`. Both:
+1. Pass `as_tool_parameters` to `agent.as_tool(parameters=...)` when defined
+2. Pass `structured_tool_error` as `failure_error_function` for all agent-as-tool calls
+3. Cap the call at `as_tool_max_turns`, or at `as_tool_turn_budget.absolute_max` when a budget is declared
+4. Run the sub-agent on its own run config, so its tool-input guardrails and `tool_output_trim` apply inside the call
+
+The runner also runs a declared `as_tool_turn_budget` — the sub-agent's own hooks and steering (see [Turn budget for sub-agents](#turn-budget-for-sub-agents-agent-as-tool)). The budget is a per-run capability, so an agent built by `create_agent_from_registry()` keeps only its hard ceiling.
 
 No manual wiring needed - just set `as_tool_parameters` on your `AgentDefinition`.
 
@@ -1697,6 +1700,7 @@ sinan_agentic_core/
 │   ├── agent_factory.py        # create_agent_from_registry()
 │   ├── capability_registry.py  # @register_capability + named capability factories
 │   ├── hosted_tools.py         # hosted tools declarable in agents.yaml (code interpreter)
+│   ├── sub_agent_tools.py      # agents named in another agent's tools, wrapped with as_tool()
 │   ├── tool_catalog.py         # YAML-driven tool catalog + MCP exposure flags
 │   ├── tool_registry.py        # ToolDefinition + registry
 │   └── guardrail_registry.py
