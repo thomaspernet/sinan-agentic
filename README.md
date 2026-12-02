@@ -1257,7 +1257,7 @@ agents:
       max_retries: 3           # ...so three attempts are bounded at 30s each
 ```
 
-`model_timeout` is its own key, not part of the `model_retry:` block. Bounding how long one attempt may hang and deciding whether to pay for another one are separate choices, and either is useful without the other. The value is seconds and must be greater than zero; a non-positive or infinite one is rejected at load time.
+`model_timeout` is its own key, not part of the `model_retry:` block. Bounding how long one attempt may hang and deciding whether to pay for another one are separate choices, and either is useful without the other. The value is seconds and must be greater than zero; a non-positive or infinite one fails `load_agent_catalog()` with a `ValueError` naming the agent and the key (`Agent 'researcher' has an invalid 'model_timeout' ...`).
 
 ```python
 from sinan_agentic_core import AgentDefinition, register_agent
