@@ -524,6 +524,60 @@ class TestLoadAgentCatalog:
         entry = catalog.get("simple")
         assert entry.tools == ["a", "b"]
 
+    @pytest.mark.parametrize("key", ["mcp_server", "tool_group", "default"])
+    def test_an_unknown_top_level_key_fails_the_load(self, tmp_path, key: str) -> None:
+        """A misspelt block fails the load naming the file and the key, not drops the block."""
+        path = tmp_path / "agents.yaml"
+        path.write_text(f"{key}: {{}}\n")
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Agents file '{path}' has an invalid '{key}': "
+            r"Extra inputs are not permitted \(got \{\}\)",
+        ) as excinfo:
+            load_agent_catalog(path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    @pytest.mark.parametrize("content", ["- my_agent\n", "false\n", "0\n"])
+    def test_a_root_that_is_not_a_mapping_fails_the_load(self, tmp_path, content: str) -> None:
+        """A list or falsy scalar root fails naming the file, not an ``AttributeError``."""
+        path = tmp_path / "agents.yaml"
+        path.write_text(content)
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Agents file '{path}' is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            load_agent_catalog(path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_every_declared_block_is_read(self, tmp_path) -> None:
+        """The four top-level blocks the file may declare all reach the catalog."""
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+            tool_groups:
+              nav: [search]
+            defaults:
+              effort: low
+            mcp_servers:
+              graph:
+                tools: [search]
+            agents:
+              simple:
+                model: default
+                description: Reads every block
+                tools:
+                  - group: nav
+        """))
+
+        catalog = load_agent_catalog(path)
+
+        entry = catalog.get("simple")
+        assert (entry.tools, entry.effort) == (["search"], "low")
+        assert catalog.get_mcp_server("graph").tools == ["search"]
+
 
 # ---------------------------------------------------------------------------
 # AgentYamlEntry
@@ -650,6 +704,57 @@ class TestLoadKnowledgeDir:
     def test_empty_dir(self, tmp_path):
         result = _load_knowledge_dir(tmp_path)
         assert result == {}
+
+    def test_an_empty_file_declares_no_knowledge(self, tmp_path):
+        (tmp_path / "global.yaml").write_text("")
+
+        assert _load_knowledge_dir(tmp_path) == {}
+
+    def test_a_file_that_is_not_a_mapping_fails(self, tmp_path):
+        (tmp_path / "global.yaml").write_text("- Graph model.\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"Knowledge file 'global' is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            _load_knowledge_dir(tmp_path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_falsy_file_that_is_not_a_mapping_fails(self, tmp_path):
+        (tmp_path / "global.yaml").write_text("false\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"Knowledge file 'global' is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            _load_knowledge_dir(tmp_path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_content_that_is_not_a_string_fails(self, tmp_path):
+        (tmp_path / "global.yaml").write_text("content: [Graph model.]\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"Knowledge file 'global' has an invalid 'content': "
+            r"Input should be a valid string \(got \['Graph model.'\]\)",
+        ) as excinfo:
+            _load_knowledge_dir(tmp_path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_misspelt_content_key_fails(self, tmp_path):
+        (tmp_path / "global.yaml").write_text("contents: Graph model.\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"Knowledge file 'global' has an invalid 'contents': "
+            r"Extra inputs are not permitted \(got 'Graph model.'\)",
+        ) as excinfo:
+            _load_knowledge_dir(tmp_path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
 
 # ---------------------------------------------------------------------------
@@ -932,6 +1037,20 @@ class TestLoadAgentCatalogWithKnowledge:
 
         simple = catalog.get("simple")
         assert simple.knowledge_text == ""
+
+    def test_a_malformed_knowledge_file_fails_the_load(self, tmp_path):
+        (tmp_path / "agents.yaml").write_text("agents: {}\n")
+        kdir = tmp_path / "knowledge"
+        kdir.mkdir()
+        (kdir / "global.yaml").write_text("- Graph model.\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"Knowledge file 'global' is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            load_agent_catalog(tmp_path / "agents.yaml", knowledge_dir=kdir)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     def test_relative_knowledge_dir(self, tmp_path):
         yaml_content = textwrap.dedent("""\

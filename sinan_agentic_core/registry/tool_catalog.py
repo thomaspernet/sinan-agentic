@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, RootModel
 
 from .declared_config import validate_declared
 from .tool_registry import ToolRegistry
@@ -79,6 +79,27 @@ class ToolYamlEntry(BaseModel):
     mcp: ToolMCPConfig | None = None
 
 
+class _DeclaredToolEntries(RootModel[dict[str, Any]]):
+    """The top-level ``tools:`` block: each tool's name and the entry it declares.
+
+    Its values are left unchecked: :class:`ToolCatalog` validates each entry as
+    :class:`ToolYamlEntry`, and names the tool when that entry is not a mapping.
+    """
+
+
+class _DeclaredToolsFile(BaseModel):
+    """The top level of ``tools.yaml``: the one block the catalog reads.
+
+    The block's value is left unchecked here: :class:`ToolCatalog` validates it
+    and names the block when it is malformed. This model guards the key set, so
+    a misspelt block (``tool:``) fails rather than loading an empty catalog.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tools: Any = None
+
+
 # ---------------------------------------------------------------------------
 # Catalog
 # ---------------------------------------------------------------------------
@@ -98,13 +119,13 @@ class ToolCatalog:
     consumer editing a resolved entry cannot write back into the catalog.
     """
 
-    def __init__(self, raw_tools: dict[str, dict[str, Any]]) -> None:
+    def __init__(self, raw_tools: dict[str, dict[str, Any]] | None) -> None:
         """Build a catalog over already-parsed ``tools.yaml`` data.
 
         Each entry is validated here, so a typo fails the load that declared it
         rather than the first ``get()`` or the startup enrichment that reads it.
 
-        The mapping is copied before it is validated, so a later edit to the
+        The mapping is copied before its entries are validated, so a later edit to the
         caller's dict does not reach the catalog and two catalogs built from the
         same data never share one mapping. Each value is a tool block that nests
         further mutable values — the ``mcp`` block, its ``annotations`` — and
@@ -112,17 +133,23 @@ class ToolCatalog:
         shallow copy would leave those nested edit paths open.
 
         Args:
-            raw_tools: Raw tool entries, keyed by tool name.
+            raw_tools: Raw tool entries, keyed by tool name. None declares no
+                tool.
 
         Raises:
-            ValueError: When a tool entry is not a mapping, or carries a key
+            ValueError: When the ``tools`` block is not a mapping of tool names
+                to entries (``tools: [search]``), naming the block, or when a
+                tool entry is not a mapping, or carries a key
                 :class:`ToolYamlEntry` (or its ``mcp`` block) does not define or
                 a value it does not accept. The message names the tool and the
                 offending key.
         """
+        declared = validate_declared(
+            _DeclaredToolEntries, "The 'tools' block", {} if raw_tools is None else raw_tools
+        ).root
         self._entries: dict[str, ToolYamlEntry] = {
             name: validate_declared(ToolYamlEntry, f"Tool '{name}'", raw)
-            for name, raw in copy.deepcopy(raw_tools).items()
+            for name, raw in copy.deepcopy(declared).items()
         }
 
     def get(self, name: str) -> ToolYamlEntry:
@@ -221,7 +248,10 @@ def load_tool_catalog(path: str | Path) -> ToolCatalog:
         ToolCatalog with all tool metadata.
 
     Raises:
-        ValueError: When a tool entry is invalid; see :class:`ToolCatalog`.
+        ValueError: When the file is not a mapping, or declares a top-level key
+            other than ``tools`` (a misspelt ``tool:``), naming the file and the
+            key; when the ``tools`` block is not a mapping, or a tool entry is
+            invalid; see :class:`ToolCatalog`.
     """
     try:
         import yaml
@@ -236,6 +266,9 @@ def load_tool_catalog(path: str | Path) -> ToolCatalog:
         return ToolCatalog(raw_tools={})
 
     with open(path, encoding="utf-8") as f:
-        data: dict[str, Any] = yaml.safe_load(f) or {}
+        data = yaml.safe_load(f)
+    declared = validate_declared(
+        _DeclaredToolsFile, f"Tools file '{path}'", {} if data is None else data
+    )
 
-    return ToolCatalog(raw_tools=data.get("tools", {}))
+    return ToolCatalog(raw_tools=declared.tools)
