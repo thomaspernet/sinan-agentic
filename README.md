@@ -606,7 +606,7 @@ catalog = load_tool_catalog("tools.yaml")
 catalog.enrich_registry(get_tool_registry())
 ```
 
-Those five fields plus the optional `mcp` block are the whole of a tool entry, and an unrecognized key there is rejected when the catalog resolves the tool — a misspelled `recovery_hints` fails at startup rather than leaving the tool without a hint.
+Those five fields plus the optional `mcp` block are the whole of a tool entry. Every entry is validated when the catalog loads: an unrecognized key or a value of the wrong type fails `load_tool_catalog()` with a `ValueError` naming the tool and the key — a misspelled `recovery_hints` reads `Tool 'search_database' has an invalid 'recovery_hints'` at startup rather than leaving the tool without a hint.
 
 ### How the merge works
 
@@ -1132,7 +1132,7 @@ agents:
             mcp_arxiv_search: Query must be at least 2 characters.
 ```
 
-Those two are the whole of that config block, and an unrecognized key there is rejected when the capability is built. `tool_registry` is not one of them: it is a live object rather than something YAML can express, and it falls back to the process-wide registry.
+Those two are the whole of that config block. An unrecognized key or a value of the wrong type there fails when the capability is built, with a `ValueError` naming the capability and the key — a misspelled `max_identical_before_stops` reads `Capability 'error_recovery' config has an invalid 'max_identical_before_stops'`. The same holds for the `turn_budget` capability's config. `tool_registry` is not one of them: it is a live object rather than something YAML can express, and it falls back to the process-wide registry.
 
 ### Configuration reference
 
@@ -1699,6 +1699,7 @@ sinan_agentic_core/
 │   ├── agent_registry.py       # AgentDefinition + registry
 │   ├── agent_factory.py        # create_agent_from_registry()
 │   ├── capability_registry.py  # @register_capability + named capability factories
+│   ├── declared_config.py      # validate_declared(): shared validation of declared YAML config
 │   ├── hosted_tools.py         # hosted tools declarable in agents.yaml (code interpreter)
 │   ├── sub_agent_tools.py      # agents named in another agent's tools, wrapped with as_tool()
 │   ├── tool_catalog.py         # YAML-driven tool catalog + MCP exposure flags

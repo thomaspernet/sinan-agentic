@@ -87,16 +87,14 @@ def test_tool_catalog_get_mcp_tools_validates_expose():
     assert catalog.get_mcp_tools() == []
 
 
-def test_tool_catalog_get_mcp_tools_rejects_malformed_expose():
-    """A non-boolean ``expose`` surfaces as a validation error, not as exposure."""
-    catalog = ToolCatalog(
-        raw_tools={
-            "think": {"description": "Think", "mcp": {"expose": "maybe"}},
-        }
-    )
-
-    with pytest.raises(ValidationError):
-        catalog.get_mcp_tools()
+def test_tool_catalog_rejects_malformed_expose_at_load():
+    """A non-boolean ``expose`` fails the load, naming the tool, not read as exposure."""
+    with pytest.raises(ValueError, match=r"Tool 'think' has an invalid 'mcp\.expose'"):
+        ToolCatalog(
+            raw_tools={
+                "think": {"description": "Think", "mcp": {"expose": "maybe"}},
+            }
+        )
 
 
 def test_tool_yaml_entry_mcp_field():
