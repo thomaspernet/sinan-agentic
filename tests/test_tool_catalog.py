@@ -142,6 +142,17 @@ class TestToolCatalogValidatesEntriesAtLoad:
             ToolCatalog(raw_tools={"search": {"categry": "graph"}})
         assert isinstance(excinfo.value.__cause__, ValidationError)
 
+    def test_a_tools_block_that_is_not_a_mapping_names_the_block(self):
+        """The block itself fails the construction naming it, not an ``AttributeError``."""
+        with pytest.raises(
+            ValueError, match=r"The 'tools' block is invalid: Input should be a valid dictionary"
+        ) as excinfo:
+            ToolCatalog(raw_tools=["search"])  # type: ignore[arg-type]
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_null_tools_block_declares_no_tool(self):
+        assert ToolCatalog(raw_tools=None).list_tools() == []
+
 
 # ---------------------------------------------------------------------------
 # ToolCatalog copies the caller's map
@@ -474,6 +485,23 @@ class TestLoadToolCatalog:
         yaml_file.write_text("other_key: value\n")
         catalog = load_tool_catalog(yaml_file)
         assert catalog.list_tools() == []
+
+    def test_a_list_tools_block_fails_the_load(self, tmp_path: Path):
+        """``tools: [x]`` fails ``load_tool_catalog()`` naming the block."""
+        yaml_file = tmp_path / "tools.yaml"
+        yaml_file.write_text("tools: [search]\n")
+
+        with pytest.raises(
+            ValueError, match=r"The 'tools' block is invalid: Input should be a valid dictionary"
+        ) as excinfo:
+            load_tool_catalog(yaml_file)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_null_tools_block_declares_no_tool(self, tmp_path: Path):
+        """``tools:`` left empty declares no tool."""
+        yaml_file = tmp_path / "tools.yaml"
+        yaml_file.write_text("tools:\n")
+        assert load_tool_catalog(yaml_file).list_tools() == []
 
     def test_enrich_from_loaded_file(self, tmp_path: Path):
         """End-to-end: load YAML, enrich registry, verify."""
