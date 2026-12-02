@@ -37,11 +37,11 @@ from ..registry.guardrail_registry import (
     attach_tool_input_guardrails,
 )
 from ..registry.hosted_tools import resolve_hosted_tools
+from ..registry.sub_agent_tools import resolve_agent_tools, sub_agent_tool_kwargs
 from ..session import AgentSession, ConversationHistory
 from ..utils.turn_budget_context import set_turn_budget
 from .capabilities import Capability
 from .code_interpreter import request_code_interpreter_outputs
-from .errors import structured_tool_error
 from .model_retry import build_model_retry_settings
 from .model_settings import (
     PROMPT_CACHE_KEY_FIELD,
@@ -957,43 +957,30 @@ class BaseAgentRunner:
         """
         agent_tools: list[Any] = []
 
-        for tool_name in tool_names:
-            if tool_name in self.tool_map:
-                agent_tools.append(self.tool_map[tool_name])
-                continue
-
-            agent_def = self.agent_registry.get(tool_name)
-            if agent_def is None:
-                logger.warning(f"Tool '{tool_name}' not found in tool or agent registry")
+        for entry in resolve_agent_tools(tool_names, self.tool_map, self.agent_registry):
+            if not isinstance(entry, AgentDefinition):
+                agent_tools.append(entry)
                 continue
 
             tool_agent = await self.create_agent(
-                agent_name=tool_name,
+                agent_name=entry.name,
                 context=context,
                 prompt_cache_key=prompt_cache_key,
             )
-            as_tool_kwargs: dict[str, Any] = {
-                "tool_name": tool_name,
-                "tool_description": agent_def.description,
-                "failure_error_function": structured_tool_error,
-            }
-            if agent_def.as_tool_parameters is not None:
-                as_tool_kwargs["parameters"] = agent_def.as_tool_parameters
+            as_tool_kwargs = sub_agent_tool_kwargs(entry)
 
             # The sub-agent's capabilities steer its model calls through its run
             # config, so they are assembled before the config that carries them.
+            # The budget's hard ceiling is already the tool's ``max_turns``.
             sub_caps: list[Capability] = []
-            budget = agent_def.as_tool_turn_budget
+            budget = entry.as_tool_turn_budget
             if budget:
                 budget.reset()
                 sub_caps.append(budget)
                 tool_agent.tools.append(request_extension_tool)
                 as_tool_kwargs["hooks"] = _CompositeHooks(sub_caps)
-                as_tool_kwargs["max_turns"] = budget.absolute_max
-            elif agent_def.as_tool_max_turns is not None:
-                as_tool_kwargs["max_turns"] = agent_def.as_tool_max_turns
 
-            sub_run_config = self._build_run_config(agent_def, sub_caps)
+            sub_run_config = self._build_run_config(entry, sub_caps)
             if sub_run_config is not None:
                 as_tool_kwargs["run_config"] = sub_run_config
 

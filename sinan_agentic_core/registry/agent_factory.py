@@ -22,13 +22,15 @@ Usage:
 
 from typing import Any
 
-from agents import Agent
+from agents import Agent, Tool
 
 from ..core.code_interpreter import request_code_interpreter_outputs
 from ..core.model_settings import apply_declared_model_settings
-from .agent_registry import get_agent_registry
+from ..core.run_config import build_run_config
+from .agent_registry import AgentDefinition, get_agent_registry
 from .guardrail_registry import attach_tool_input_guardrails, get_guardrail_registry
 from .hosted_tools import resolve_hosted_tools
+from .sub_agent_tools import resolve_agent_tools, sub_agent_tool_kwargs
 from .tool_registry import get_tool_registry
 
 
@@ -39,8 +41,11 @@ def create_agent_from_registry(
     """Build an Agent instance from registry definitions.
 
     Looks up the AgentDefinition by name, resolves its tool references through
-    the ToolRegistry, its hosted tools (declared in ``agents.yaml`` or built in
-    Python) through :func:`resolve_hosted_tools`, its handoffs through
+    :func:`resolve_agent_tools` — a registered agent named in ``tools`` built
+    here too and wrapped with ``as_tool()`` on the terms
+    :func:`sub_agent_tool_kwargs` reads off its definition — its hosted tools
+    (declared in ``agents.yaml`` or built in Python) through
+    :func:`resolve_hosted_tools`, its handoffs through
     :meth:`AgentRegistry.resolve_handoffs` — each handed-off agent built here
     too, on its own declared model — and its guardrail references through the
     GuardrailRegistry, and returns a fully configured Agent. Each guardrail lands in the SDK slot
@@ -52,6 +57,11 @@ def create_agent_from_registry(
     single attempt hangs past the declared bound, and the model reasons and
     answers as declared. An agent carrying a code interpreter also asks for the
     call's outputs, so its logs and images come back on the call.
+
+    A sub-agent declaring ``as_tool_turn_budget`` is capped at the budget's hard
+    ceiling here, but the soft budget itself — its steering, its
+    ``request_extension`` tool and its turn counting — is a per-run capability,
+    so it runs only under ``BaseAgentRunner``.
 
     NOTE: run-level settings are not wired here — they belong to the run, not
     the agent, so a caller driving ``Runner`` themselves passes them in.
@@ -118,7 +128,12 @@ def create_agent_from_registry(
     guardrails = guardrail_registry.resolve(agent_def.guardrails)
     tools = attach_tool_input_guardrails(
         [
-            *tool_registry.get_tool_functions(agent_def.tools),
+            *(
+                _wrap_sub_agent(entry) if isinstance(entry, AgentDefinition) else entry
+                for entry in resolve_agent_tools(
+                    agent_def.tools, tool_registry.get_all_functions(), agent_registry
+                )
+            ),
             *resolve_hosted_tools(agent_def.hosted_tools),
         ],
         guardrails.tool_input_guardrails,
@@ -149,3 +164,19 @@ def create_agent_from_registry(
         agent_kwargs["model_settings"] = model_settings
 
     return Agent(**agent_kwargs)
+
+
+def _wrap_sub_agent(sub_agent: AgentDefinition) -> Tool:
+    """Build *sub_agent* here and wrap it as a tool its parent can call.
+
+    The sub-agent runs on the arguments :func:`sub_agent_tool_kwargs` reads off
+    its definition and on the run config :func:`build_run_config` derives for
+    it, so its own tool-input guardrails and tool-output trimming apply inside
+    the call.
+    """
+    as_tool_kwargs = sub_agent_tool_kwargs(sub_agent)
+    tool_agent = create_agent_from_registry(sub_agent.name)
+    run_config = build_run_config(tool_agent)
+    if run_config is not None:
+        as_tool_kwargs["run_config"] = run_config
+    return tool_agent.as_tool(**as_tool_kwargs)
