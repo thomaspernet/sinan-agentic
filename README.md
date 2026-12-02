@@ -445,6 +445,26 @@ register_agent(AgentDefinition(
 
 Settings are validated into `CodeInterpreterSettings` when the catalog loads. An unknown hosted tool name, an unknown setting or an invalid value fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry (`Agent 'analyst' hosted_tools[0] (code_interpreter) has an invalid 'memory_limit' ...`). Hosted tools built in Python and passed to `AgentDefinition(hosted_tools=...)` work as before, and the two can be combined in one list. Both agent-building paths add them to the agent the same way: `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`.
 
+#### Code interpreter steps in the stream
+
+`chat_streamed()` and `BaseAgentRunner`'s streamed execution report a code interpreter call under the tool name `code_interpreter` — in its `tool_call` event and in `answer`'s `tools_called` — however the tool was attached. An agent carrying the tool asks the API for the call's outputs (`code_interpreter_call.outputs`), so what the code printed and drew reaches the stream:
+
+```python
+async for event in chat_streamed("Plot revenue by month", agent_name="analyst", session=session):
+    if event["event"] == "tool_call" and event["data"]["tool"] == "code_interpreter":
+        show_code(event["data"]["code"])          # what the model ran
+    elif event["event"] == "code_interpreter_image":
+        place_image(event["data"]["url"], under=event["data"]["call_id"])
+```
+
+| Event | Payload | Meaning |
+|---|---|---|
+| `tool_call` | `{"tool": "code_interpreter", "message": "...", "call_id": "...", "container_id": "...", "code": "..."}` | the step, with the code it ran (`None` when the provider sent none) |
+| `tool_output` | `{"output": "..."}` | one text log the code printed, previewed like any tool output |
+| `code_interpreter_image` | `{"url": "...", "call_id": "...", "container_id": "..."}` | one image the code drew, and the call that drew it |
+
+The outputs follow their `tool_call` event in the order the call produced them. Fetching the image and placing it in the reply is the app's choice.
+
 ### API reference
 
 | Method | Returns | Description |
@@ -1654,9 +1674,11 @@ sinan_agentic_core/
 │   │   ├── __init__.py
 │   │   ├── base.py               # Capability base class + lifecycle hooks
 │   │   └── steering.py           # Delivers instruction fragments at the tail of the model input
+│   ├── code_interpreter.py       # code interpreter outputs: the include request and their stream events
 │   ├── errors.py                 # structured_tool_error for agent-as-tool failures
 │   ├── output_recovery.py        # invalid_final_output handler (salvages structured output)
 │   ├── run_config.py             # build_run_config() — run-level SDK settings for a built agent
+│   ├── tool_call_events.py       # tool_call stream events shared by both streaming paths
 │   ├── tool_error_recovery.py    # ToolErrorRecovery capability
 │   ├── tool_tracer.py            # ToolTracer capability (non-streaming tool-call tracing)
 │   ├── turn_budget.py            # TurnBudget capability
