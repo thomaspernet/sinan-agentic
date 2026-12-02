@@ -22,6 +22,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..core.capabilities import Capability
+from .declared_config import validate_declared
 
 CapabilityFactory = Callable[[dict[str, Any]], Capability]
 
@@ -125,8 +126,16 @@ def register_capability(
 # Built-in capability factories
 # ---------------------------------------------------------------------------
 
+_TURN_BUDGET = "turn_budget"
+_ERROR_RECOVERY = "error_recovery"
 
-@register_capability("turn_budget")
+
+def _config_owner(name: str) -> str:
+    """Name a capability's declared config the way a validation failure reports it."""
+    return f"Capability '{name}' config"
+
+
+@register_capability(_TURN_BUDGET)
 def _build_turn_budget(config: dict[str, Any]) -> Capability:
     """Build a :class:`TurnBudget` from YAML config.
 
@@ -135,15 +144,21 @@ def _build_turn_budget(config: dict[str, Any]) -> Capability:
     one way. ``absolute_max`` is the agent's hard ceiling rather than part of the
     declared budget, so it is read off the entry and passed alongside; on the
     shorthand path it comes from the agent's ``max_turns``.
+
+    Raises:
+        ValueError: When the config carries a key :class:`TurnBudgetConfig` does
+            not define or a value it does not accept, naming the capability and
+            the offending key.
     """
     from ..core.turn_budget import TurnBudgetConfig
 
     declared = dict(config)
     absolute_max = declared.pop("absolute_max", None)
-    return TurnBudgetConfig(**declared).build(absolute_max)
+    budget = validate_declared(TurnBudgetConfig, _config_owner(_TURN_BUDGET), declared)
+    return budget.build(absolute_max)
 
 
-@register_capability("error_recovery")
+@register_capability(_ERROR_RECOVERY)
 def _build_error_recovery(config: dict[str, Any]) -> Capability:
     """Build a :class:`ToolErrorRecovery` from YAML config.
 
@@ -153,12 +168,18 @@ def _build_error_recovery(config: dict[str, Any]) -> Capability:
     which lives there rather than here so YAML users do not plumb it through.
     ``tool_registry`` is a live object rather than part of the declared config,
     so it is read off the config and passed alongside.
+
+    Raises:
+        ValueError: When the config carries a key
+            :class:`ToolErrorRecoveryConfig` does not define or a value it does
+            not accept, naming the capability and the offending key.
     """
     from ..core.tool_error_recovery import ToolErrorRecoveryConfig
 
     declared = dict(config)
     tool_registry = declared.pop("tool_registry", None)
-    return ToolErrorRecoveryConfig(**declared).build(tool_registry)
+    recovery = validate_declared(ToolErrorRecoveryConfig, _config_owner(_ERROR_RECOVERY), declared)
+    return recovery.build(tool_registry)
 
 
 @register_capability("tool_tracer")

@@ -1132,7 +1132,7 @@ agents:
             mcp_arxiv_search: Query must be at least 2 characters.
 ```
 
-Those two are the whole of that config block, and an unrecognized key there is rejected when the capability is built. `tool_registry` is not one of them: it is a live object rather than something YAML can express, and it falls back to the process-wide registry.
+Those two are the whole of that config block. An unrecognized key or a value of the wrong type there fails when the capability is built, with a `ValueError` naming the capability and the key — a misspelled `max_identical_before_stops` reads `Capability 'error_recovery' config has an invalid 'max_identical_before_stops'`. The same holds for the `turn_budget` capability's config. `tool_registry` is not one of them: it is a live object rather than something YAML can express, and it falls back to the process-wide registry.
 
 ### Configuration reference
 

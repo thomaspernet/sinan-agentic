@@ -943,6 +943,20 @@ class TestParseCapabilities:
         with pytest.raises(TypeError, match="expected a list"):
             _parse_capabilities("a", {"name": "turn_budget"})
 
+    def test_config_that_is_not_a_mapping_names_the_agent_and_entry(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' capabilities\[1\] has an invalid 'config'"
+        ) as excinfo:
+            _parse_capabilities(
+                "a", ["error_recovery", {"name": "turn_budget", "config": ["not", "a", "map"]}]
+            )
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_name_that_is_not_a_string_names_the_agent_and_entry(self) -> None:
+        with pytest.raises(ValueError, match=r"Agent 'a' capabilities\[0\] has an invalid 'name'"):
+            _parse_capabilities("a", [{"name": 5}])
+
 
 class TestCatalogParsesCapabilitiesBlock:
     def test_string_form_in_yaml(self, tmp_path) -> None:
