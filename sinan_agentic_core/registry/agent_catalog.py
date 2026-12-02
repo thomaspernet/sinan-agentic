@@ -254,6 +254,11 @@ def _parse_capabilities(agent_name: str, raw: Any) -> list[CapabilityRef]:
     Each entry must be either a string (name only) or a mapping with a
     ``name`` key and optional ``config`` mapping. Unknown capability names
     raise :class:`CapabilityNotFoundError`.
+
+    Raises:
+        ValueError: When a mapping entry is missing its ``name``, or its
+            ``name`` is not a string or its ``config`` not a mapping. The message
+            names the agent, the entry and the offending key.
     """
     if not raw:
         return []
@@ -266,20 +271,17 @@ def _parse_capabilities(agent_name: str, raw: Any) -> list[CapabilityRef]:
     registry = get_capability_registry()
     refs: list[CapabilityRef] = []
     for index, item in enumerate(raw):
+        entry = f"Agent '{agent_name}' capabilities[{index}]"
         if isinstance(item, str):
             ref = CapabilityRef(name=item)
         elif isinstance(item, dict):
             if "name" not in item:
-                raise ValueError(
-                    f"Agent '{agent_name}' capabilities[{index}] is missing "
-                    f"the required 'name' key."
-                )
-            ref = CapabilityRef(name=item["name"], config=item.get("config", {}) or {})
-        else:
-            raise TypeError(
-                f"Agent '{agent_name}' capabilities[{index}] must be a "
-                f"string or mapping, got {type(item).__name__}."
+                raise ValueError(f"{entry} is missing the required 'name' key.")
+            ref = validate_declared(
+                CapabilityRef, entry, {"name": item["name"], "config": item.get("config") or {}}
             )
+        else:
+            raise TypeError(f"{entry} must be a string or mapping, got {type(item).__name__}.")
 
         if not registry.is_registered(ref.name):
             available = ", ".join(registry.list_names()) or "<none>"

@@ -341,9 +341,20 @@ class TestBuiltInCapabilities:
         assert from_list == from_shorthand
 
     def test_build_turn_budget_rejects_an_unknown_key(self) -> None:
-        """An unrecognized key raised before the shared translator, and still does."""
-        with pytest.raises(ValidationError, match="typo"):
+        """A typo names the capability and the key, rather than a bare ValidationError."""
+        with pytest.raises(
+            ValueError, match=r"Capability 'turn_budget' config has an invalid 'typo'"
+        ) as excinfo:
             get_capability_registry().build("turn_budget", {"typo": 5})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_build_turn_budget_rejects_a_bad_value(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Capability 'turn_budget' config has an invalid 'default_turns'.*'many'",
+        ):
+            get_capability_registry().build("turn_budget", {"default_turns": "many"})
 
     def test_build_error_recovery_uses_global_tool_registry(self) -> None:
         reg = get_capability_registry()
@@ -386,6 +397,17 @@ class TestBuiltInCapabilities:
         assert from_list.max_identical_before_stop == from_shorthand.max_identical_before_stop
 
     def test_build_error_recovery_rejects_an_unknown_key(self) -> None:
-        """An unrecognized key raised before the shared translator, and still does."""
-        with pytest.raises(ValidationError, match="typo"):
+        """A typo names the capability and the key, rather than a bare ValidationError."""
+        with pytest.raises(
+            ValueError, match=r"Capability 'error_recovery' config has an invalid 'typo'"
+        ) as excinfo:
             get_capability_registry().build("error_recovery", {"typo": 5})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_build_error_recovery_names_a_bad_nested_value_by_its_path(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Capability 'error_recovery' config has an invalid 'mcp_hints\.mcp_search'",
+        ):
+            get_capability_registry().build("error_recovery", {"mcp_hints": {"mcp_search": 3}})
