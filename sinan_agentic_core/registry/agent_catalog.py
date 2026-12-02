@@ -297,6 +297,31 @@ def _parse_agents(raw: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, 
     return copy.deepcopy(validate_declared(_DeclaredAgents, "The 'agents' block", declared).root)
 
 
+class _DeclaredMCPServers(RootModel[dict[str, Any]]):
+    """The top-level ``mcp_servers:`` block: each server's name and the block it declares.
+
+    A root model, as :class:`_DeclaredAgents` is, but its values are left
+    unchecked: :func:`_validate_mcp_server` validates each server's block, and
+    names the server when that block is not a mapping.
+    """
+
+
+def _parse_mcp_servers(raw: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    """Validate the ``mcp_servers:`` block and return a copy the caller does not share.
+
+    A null block declares no server. The copy is deep, so a later edit to a
+    value nested in a server's block of *raw* cannot reach the result.
+
+    Raises:
+        ValueError: When the block is not a mapping (``mcp_servers: [graph]``).
+            The message names the block.
+    """
+    declared = {} if raw is None else raw
+    return copy.deepcopy(
+        validate_declared(_DeclaredMCPServers, "The 'mcp_servers' block", declared).root
+    )
+
+
 class _ToolEntry(BaseModel):
     """One entry of a declared tools list: a tool, possibly conditional, or a tool group.
 
@@ -700,6 +725,7 @@ class AgentCatalog:
                 no agent.
             knowledge: Pre-loaded knowledge text, keyed by scope name.
             raw_mcp_servers: Raw ``mcp_servers`` blocks, keyed by server name.
+                None declares no server.
             model_defaults: The raw top-level ``defaults:`` block — the
                 ``effort``, ``verbosity`` and ``reasoning_summary`` every agent
                 that declares none of its own inherits.
@@ -722,8 +748,9 @@ class AgentCatalog:
                 ``name``/``config`` mappings, names an unknown hosted tool or
                 carries settings it does not accept, or an agent's
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
-                not a mapping or carries a key or value its model rejects, or an
-                ``mcp_servers`` block is not a mapping or carries a key or value
+                not a mapping or carries a key or value its model rejects, or the
+                ``mcp_servers`` block is not a mapping of server names to blocks,
+                or a server's block is not a mapping or carries a key or value
                 ``MCPServerConfig`` rejects, or its ``tools`` or ``write_tools`` is
                 not a list of tool names, ``{group: name}`` or
                 ``{tool: name, when: dot.path}`` mappings. The message names the agent, the MCP
@@ -733,7 +760,7 @@ class AgentCatalog:
         """
         self._tool_groups: dict[str, list[str]] = _parse_tool_groups(tool_groups)
         self._raw_agents: dict[str, dict[str, Any]] = _parse_agents(raw_agents)
-        self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
+        self._raw_mcp_servers: dict[str, dict[str, Any]] = _parse_mcp_servers(raw_mcp_servers)
 
         defaults = validate_declared(
             DeclaredModelSettings, "The 'defaults' block", model_defaults or {}
@@ -997,7 +1024,8 @@ def load_agent_catalog(
             ``tools`` list is malformed, an agent's ``hosted_tools`` is malformed,
             names an unknown hosted tool or carries invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
-            block is invalid, or an ``mcp_servers`` block, its ``tools`` and
+            block is invalid, or the ``mcp_servers`` block is not a mapping of
+            server names to blocks, or a server's block, its ``tools`` and
             ``write_tools`` lists included, is invalid.
     """
     try:
@@ -1026,6 +1054,6 @@ def load_agent_catalog(
         tool_groups=data.get("tool_groups"),
         raw_agents=data.get("agents"),
         knowledge=knowledge,
-        raw_mcp_servers=data.get("mcp_servers", {}),
+        raw_mcp_servers=data.get("mcp_servers"),
         model_defaults=data.get("defaults"),
     )
