@@ -79,20 +79,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-class CapabilityRef(BaseModel):
-    """Reference to a registered capability with optional config.
+class _NamedEntry(BaseModel):
+    """A declared list entry naming something, with an optional ``config`` mapping.
 
-    Parsed from the explicit ``capabilities:`` list in ``agents.yaml``::
-
-        capabilities:
-          - name: turn_budget
-            config: { default_turns: 10 }
-          - name: my_custom_capability
-          - error_recovery
-
-    A bare name is a reference with no config, and a null ``config`` is an
-    empty one. Unknown keys are rejected, so a misspelt ``config`` fails the
-    load instead of being dropped.
+    The shape the ``capabilities:`` and ``hosted_tools:`` lists share: a bare
+    name is an entry with no config, and a null ``config`` is an empty one.
+    Unknown keys are rejected, so a misspelt ``config`` fails the load instead
+    of being dropped.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -109,6 +102,21 @@ class CapabilityRef(BaseModel):
     @classmethod
     def _null_config_is_empty(cls, value: Any) -> Any:
         return {} if value is None else value
+
+
+class CapabilityRef(_NamedEntry):
+    """Reference to a registered capability with optional config.
+
+    Parsed from the explicit ``capabilities:`` list in ``agents.yaml``::
+
+        capabilities:
+          - name: turn_budget
+            config: { default_turns: 10 }
+          - name: my_custom_capability
+          - error_recovery
+
+    Its shape is :class:`_NamedEntry`'s.
+    """
 
 
 class DeclaredModelSettings(BaseModel):
@@ -489,58 +497,59 @@ def _resolve_declared_model_settings(
 # Hosted tools resolution
 # ---------------------------------------------------------------------------
 
-_HOSTED_TOOL_ENTRY_KEYS = frozenset({"name", "config"})
+
+class _DeclaredHostedTool(_NamedEntry):
+    """One entry of an agent's ``hosted_tools:`` list: a hosted tool and its raw settings.
+
+    The name must be one :data:`HOSTED_TOOL_SETTINGS` knows. The ``config``
+    mapping is validated afterwards by that tool's own settings model.
+    """
+
+    @field_validator("name")
+    @classmethod
+    def _a_known_hosted_tool(cls, name: str) -> str:
+        if name not in HOSTED_TOOL_SETTINGS:
+            available = ", ".join(sorted(HOSTED_TOOL_SETTINGS))
+            raise ValueError(f"unknown hosted tool; available: {available}")
+        return name
 
 
-def _parse_hosted_tools(agent_name: str, raw: Any) -> list[HostedToolSettings]:
-    """Parse the ``hosted_tools:`` list on an agent entry into typed settings.
+class _DeclaredHostedTools(BaseModel):
+    """The ``hosted_tools:`` list on an agent entry: the hosted tools it uses."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hosted_tools: list[_DeclaredHostedTool] = []
+
+
+def _parse_hosted_tools(agent_name: str, raw: dict[str, Any]) -> list[HostedToolSettings]:
+    """Validate the ``hosted_tools:`` list on an agent entry into typed settings.
 
     Each entry is a hosted tool's name, or a mapping with a ``name`` and an
-    optional ``config`` mapping of that tool's settings. A missing or null list
-    declares none.
+    optional ``config`` mapping of that tool's settings. A key the agent leaves
+    out, or sets to null, declares none.
 
     Raises:
-        ValueError: When the list or an entry is malformed, names a hosted tool
-            :data:`HOSTED_TOOL_SETTINGS` does not know, or carries settings that
-            tool does not accept. The message names the agent and the entry.
+        ValueError: When ``hosted_tools`` is not a list, an entry is neither a
+            name nor a mapping (``hosted_tools: [5]``), or a mapping entry has
+            no ``name``, a ``name`` that is not a string or not a hosted tool
+            :data:`HOSTED_TOOL_SETTINGS` knows, a ``config`` that is not a
+            mapping or a key other than ``name`` and ``config``. The message
+            names the agent and the entry's position (``hosted_tools.0``). Also
+            when an entry's ``config`` carries settings its tool does not
+            accept, naming the agent, the entry and the tool
+            (``hosted_tools.0 (code_interpreter)``).
     """
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        raise ValueError(
-            f"Agent '{agent_name}' has invalid 'hosted_tools' — "
-            f"expected a list, got {type(raw).__name__}."
+    declared = {"hosted_tools": raw["hosted_tools"]} if raw.get("hosted_tools") is not None else {}
+    entries = validate_declared(_DeclaredHostedTools, f"Agent '{agent_name}'", declared)
+    return [
+        validate_declared(
+            HOSTED_TOOL_SETTINGS[entry.name],
+            f"Agent '{agent_name}' hosted_tools.{index} ({entry.name})",
+            entry.config,
         )
-
-    parsed: list[HostedToolSettings] = []
-    for index, item in enumerate(raw):
-        entry = f"Agent '{agent_name}' hosted_tools[{index}]"
-        name: Any
-        config: Any
-        if isinstance(item, str):
-            name, config = item, {}
-        elif isinstance(item, dict):
-            unknown = sorted(set(item) - _HOSTED_TOOL_ENTRY_KEYS)
-            if unknown:
-                raise ValueError(
-                    f"{entry} has unknown keys {unknown}; an entry takes 'name' and 'config'."
-                )
-            if "name" not in item:
-                raise ValueError(f"{entry} is missing the required 'name' key.")
-            name, config = item["name"], item.get("config") or {}
-        else:
-            raise ValueError(
-                f"{entry} must be a hosted tool name or mapping, got {type(item).__name__}."
-            )
-
-        if not isinstance(name, str):
-            raise ValueError(f"{entry} has a 'name' that is not a string: {name!r}.")
-        settings_model = HOSTED_TOOL_SETTINGS.get(name)
-        if settings_model is None:
-            available = ", ".join(sorted(HOSTED_TOOL_SETTINGS))
-            raise ValueError(f"{entry} names unknown hosted tool {name!r}. Available: {available}")
-        parsed.append(validate_declared(settings_model, f"{entry} ({name})", config))
-    return parsed
+        for index, entry in enumerate(entries.hosted_tools)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -601,8 +610,9 @@ class AgentCatalog:
                 the model does not accept, an agent's ``knowledge`` is not a
                 list of scope names, an agent's ``capabilities`` is not a list
                 of capability names or ``name``/``config`` mappings, an
-                agent's ``hosted_tools`` names an unknown hosted
-                tool or settings it does not accept, or an agent's
+                agent's ``hosted_tools`` is not a list of hosted tool names or
+                ``name``/``config`` mappings, names an unknown hosted tool or
+                carries settings it does not accept, or an agent's
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
                 not a mapping or carries a key or value its model rejects, or an
                 ``mcp_servers`` block is not a mapping or carries a key or value
@@ -635,8 +645,7 @@ class AgentCatalog:
             name: _parse_capabilities(name, raw) for name, raw in self._raw_agents.items()
         }
         self._hosted_tools: dict[str, list[HostedToolSettings]] = {
-            name: _parse_hosted_tools(name, raw.get("hosted_tools"))
-            for name, raw in self._raw_agents.items()
+            name: _parse_hosted_tools(name, raw) for name, raw in self._raw_agents.items()
         }
         self._optional_blocks: dict[str, _OptionalBlocks] = {
             name: _parse_optional_blocks(name, raw) for name, raw in self._raw_agents.items()
@@ -874,7 +883,8 @@ def load_agent_catalog(
             ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
             or ``tool_rules``, when the ``defaults:`` block or an agent declares
             an invalid ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
-            ``hosted_tools`` names an unknown hosted tool or invalid settings, or
+            ``hosted_tools`` is malformed, names an unknown hosted tool or carries
+            invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
             block is invalid, or an ``mcp_servers`` block is invalid.
     """
