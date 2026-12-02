@@ -1,7 +1,7 @@
 """Agent YAML catalog — load agent definitions from a YAML file.
 
-Static agent config (model, description, tools) lives in YAML.
-Dynamic parts (instructions, output_dataclass, hosted_tools) stay in Python.
+Static agent config (model, description, tools, hosted tools) lives in YAML.
+Dynamic parts (instructions, output_dataclass) stay in Python.
 
 Features:
   - tool_groups: reusable named tool sets, referenced via ``group: name``
@@ -14,6 +14,9 @@ Features:
     agent, with a top-level ``defaults:`` block covering every agent that
     declares none. Validated when the catalog loads; ``get()`` returns the
     effective values.
+  - Hosted tools: ``hosted_tools:`` lists OpenAI hosted tools (code
+    interpreter) by name with typed settings. Validated when the catalog loads;
+    ``AgentYamlEntry.build_hosted_tools()`` builds the SDK tool objects.
 
 Usage::
 
@@ -37,6 +40,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from agents import Tool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..core.capabilities import Capability
@@ -49,6 +53,7 @@ from .capability_registry import (
     CapabilityNotFoundError,
     get_capability_registry,
 )
+from .hosted_tools import HOSTED_TOOL_SETTINGS, HostedToolSettings
 
 if TYPE_CHECKING:
     from ..mcp.yaml_schema import MCPServerConfig
@@ -114,6 +119,7 @@ class AgentYamlEntry(BaseModel):
     effort: ReasoningEffort | None = None
     verbosity: Verbosity | None = None
     reasoning_summary: ReasoningSummary | None = None
+    hosted_tools: list[HostedToolSettings] = []
     tool_rules: dict[str, dict[str, Any]] = {}
 
     def build_turn_budget(self) -> TurnBudget | None:
@@ -157,6 +163,14 @@ class AgentYamlEntry(BaseModel):
         for ref in self.capabilities:
             built.append(registry.build(ref.name, ref.config))
         return built
+
+    def build_hosted_tools(self) -> list[Tool]:
+        """Build the SDK tools for the hosted tools this agent declares.
+
+        Each call builds fresh tool objects, in declaration order, ready for
+        ``AgentDefinition(hosted_tools=...)``.
+        """
+        return [settings.build() for settings in self.hosted_tools]
 
 
 # ---------------------------------------------------------------------------
@@ -301,18 +315,20 @@ def _parse_optional_block(
 # ---------------------------------------------------------------------------
 
 
-def _parse_declared_model_settings(owner: str, raw: dict[str, Any]) -> DeclaredModelSettings:
-    """Validate *raw* as a :class:`DeclaredModelSettings`, naming *owner* and the key on failure.
+def _validate_declared(model: type[_ConfigT], owner: str, raw: Any) -> _ConfigT:
+    """Validate *raw* as *model*, naming *owner* and the offending key on failure.
 
     Raises:
-        ValueError: When a value is not one the model accepts (``effort: hihg``)
-            or, through ``extra="forbid"``, when *raw* carries a key the block
-            does not define.
+        ValueError: When a value is not one the model accepts (``effort: hihg``),
+            when *raw* carries a key the model does not define (models declared
+            with ``extra="forbid"``), or when a cross-field check fails.
     """
     try:
-        return DeclaredModelSettings(**raw)
+        return model.model_validate(raw)
     except ValidationError as exc:
         error = exc.errors()[0]
+        if not error["loc"]:
+            raise ValueError(f"{owner} is invalid: {error['msg']}") from exc
         key = ".".join(str(part) for part in error["loc"])
         raise ValueError(
             f"{owner} has an invalid '{key}': {error['msg']} (got {error.get('input')!r})"
@@ -331,8 +347,66 @@ def _resolve_declared_model_settings(
         for key in DeclaredModelSettings.model_fields
         if raw_agent.get(key) is not None
     }
-    own = _parse_declared_model_settings(f"Agent '{agent_name}'", declared)
+    own = _validate_declared(DeclaredModelSettings, f"Agent '{agent_name}'", declared)
     return defaults.model_copy(update=own.model_dump(exclude_none=True))
+
+
+# ---------------------------------------------------------------------------
+# Hosted tools resolution
+# ---------------------------------------------------------------------------
+
+_HOSTED_TOOL_ENTRY_KEYS = frozenset({"name", "config"})
+
+
+def _parse_hosted_tools(agent_name: str, raw: Any) -> list[HostedToolSettings]:
+    """Parse the ``hosted_tools:`` list on an agent entry into typed settings.
+
+    Each entry is a hosted tool's name, or a mapping with a ``name`` and an
+    optional ``config`` mapping of that tool's settings. A missing or null list
+    declares none.
+
+    Raises:
+        ValueError: When the list or an entry is malformed, names a hosted tool
+            :data:`HOSTED_TOOL_SETTINGS` does not know, or carries settings that
+            tool does not accept. The message names the agent and the entry.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(
+            f"Agent '{agent_name}' has invalid 'hosted_tools' — "
+            f"expected a list, got {type(raw).__name__}."
+        )
+
+    parsed: list[HostedToolSettings] = []
+    for index, item in enumerate(raw):
+        entry = f"Agent '{agent_name}' hosted_tools[{index}]"
+        name: Any
+        config: Any
+        if isinstance(item, str):
+            name, config = item, {}
+        elif isinstance(item, dict):
+            unknown = sorted(set(item) - _HOSTED_TOOL_ENTRY_KEYS)
+            if unknown:
+                raise ValueError(
+                    f"{entry} has unknown keys {unknown}; an entry takes 'name' and 'config'."
+                )
+            if "name" not in item:
+                raise ValueError(f"{entry} is missing the required 'name' key.")
+            name, config = item["name"], item.get("config") or {}
+        else:
+            raise ValueError(
+                f"{entry} must be a hosted tool name or mapping, got {type(item).__name__}."
+            )
+
+        if not isinstance(name, str):
+            raise ValueError(f"{entry} has a 'name' that is not a string: {name!r}.")
+        settings_model = HOSTED_TOOL_SETTINGS.get(name)
+        if settings_model is None:
+            available = ", ".join(sorted(HOSTED_TOOL_SETTINGS))
+            raise ValueError(f"{entry} names unknown hosted tool {name!r}. Available: {available}")
+        parsed.append(_validate_declared(settings_model, f"{entry} ({name})", config))
+    return parsed
 
 
 # ---------------------------------------------------------------------------
@@ -383,19 +457,27 @@ class AgentCatalog:
         Raises:
             ValueError: When the ``defaults:`` block or an agent declares an
                 ``effort``, ``verbosity`` or ``reasoning_summary`` the model does
-                not accept. The message names the agent (or the block) and the
-                key, so a typo fails the load rather than a run.
+                not accept, or an agent's ``hosted_tools`` names an unknown
+                hosted tool or settings it does not accept. The message names the
+                agent (or the block) and the offending key or entry, so a typo
+                fails the load rather than a run.
         """
         self._tool_groups: dict[str, list[str]] = copy.deepcopy(tool_groups)
         self._raw_agents: dict[str, dict[str, Any]] = copy.deepcopy(raw_agents)
         self._knowledge: dict[str, str] = dict(knowledge or {})
         self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
 
-        defaults = _parse_declared_model_settings("The 'defaults' block", model_defaults or {})
+        defaults = _validate_declared(
+            DeclaredModelSettings, "The 'defaults' block", model_defaults or {}
+        )
         # Resolved once, here, so an invalid value fails the load that declared it
         # rather than the first get() — or the first run — that reads it.
         self._declared_model_settings: dict[str, DeclaredModelSettings] = {
             name: _resolve_declared_model_settings(name, raw, defaults)
+            for name, raw in self._raw_agents.items()
+        }
+        self._hosted_tools: dict[str, list[HostedToolSettings]] = {
+            name: _parse_hosted_tools(name, raw.get("hosted_tools"))
             for name, raw in self._raw_agents.items()
         }
 
@@ -452,6 +534,7 @@ class AgentCatalog:
             effort=declared.effort,
             verbosity=declared.verbosity,
             reasoning_summary=declared.reasoning_summary,
+            hosted_tools=list(self._hosted_tools[name]),
         )
 
     def is_enabled(
@@ -593,7 +676,8 @@ def load_agent_catalog(
 
     Raises:
         ValueError: When the ``defaults:`` block or an agent declares an invalid
-            ``effort``, ``verbosity`` or ``reasoning_summary``.
+            ``effort``, ``verbosity`` or ``reasoning_summary``, or an agent's
+            ``hosted_tools`` names an unknown hosted tool or invalid settings.
     """
     try:
         import yaml

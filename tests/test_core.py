@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from agents import (
     Agent,
+    CodeInterpreterTool,
     GuardrailFunctionOutput,
     MaxTurnsExceeded,
     ModelBehaviorError,
@@ -38,6 +39,7 @@ from sinan_agentic_core.core.output_recovery import recover_invalid_final_output
 from sinan_agentic_core.core.stream_preview import tool_output_preview
 from sinan_agentic_core.core.tool_output_trim import ToolOutputTrimConfig
 from sinan_agentic_core.models.context import AgentContext
+from sinan_agentic_core.registry.agent_catalog import AgentCatalog
 from sinan_agentic_core.registry.agent_registry import AgentDefinition, AgentRegistry
 from sinan_agentic_core.registry.guardrail_registry import (
     GuardrailCategory,
@@ -299,6 +301,35 @@ class TestCreateAgent:
         agent = await runner.create_agent("hosted_agent", ctx)
         assert agent.name == "hosted_agent"
         assert mock_tool in agent.tools
+
+    async def test_hosted_tools_declared_in_yaml_reach_the_agent(self, runner):
+        entry = AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "analyst": {
+                    "model": "gpt-4o",
+                    "description": "Analyses data",
+                    "hosted_tools": [
+                        {"name": "code_interpreter", "config": {"memory_limit": "4g"}}
+                    ],
+                }
+            },
+        ).get("analyst")
+        python_tool = Mock()
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="analyst",
+                description=entry.description,
+                instructions="test",
+                hosted_tools=[*entry.build_hosted_tools(), lambda: python_tool],
+            )
+        )
+
+        agent = await runner.create_agent("analyst", AgentContext(database_connector=Mock()))
+
+        (code_interpreter,) = [t for t in agent.tools if isinstance(t, CodeInterpreterTool)]
+        assert code_interpreter.tool_config["container"] == {"type": "auto", "memory_limit": "4g"}
+        assert python_tool in agent.tools
 
 
 # ------------------------------------------------------------------ #

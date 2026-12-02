@@ -22,7 +22,7 @@ A framework for building AI agents using the OpenAI Agents SDK. Fork this reposi
 - **Dynamic Context** - Pass runtime data to instructions and tools
 - **InstructionBuilder** - Base class for section-based instruction assembly (persona, context, steps, rules, output)
 - **Output Models** - `ToolOutput` and `ChatResponse` dataclasses
-- **Agent Catalog** - Load agent definitions (model, description, tools) from a YAML file
+- **Agent Catalog** - Load agent definitions (model, description, tools, hosted tools such as code interpreter) from a YAML file
 - **Tool Catalog** - Load tool metadata (description, category, recovery hints) from a YAML file
 - **Knowledge Store** - Inject domain knowledge from YAML files into agent system prompts
 - **Structured Agent-as-Tool** - Typed input schemas and structured error handling for sub-agent calls
@@ -294,7 +294,7 @@ For agents with fundamentally different instruction paths (e.g., surface vs deep
 
 ## Agent Catalog (YAML-driven agent config)
 
-Keep static agent config (model, description, tools) in a YAML file instead of scattered across Python files. Dynamic parts (instructions, output_dataclass, hosted_tools) stay in Python.
+Keep static agent config (model, description, tools, hosted tools) in a YAML file instead of scattered across Python files. Dynamic parts (instructions, output_dataclass) stay in Python.
 
 ### Basic usage
 
@@ -396,9 +396,54 @@ if catalog.is_enabled("web_search_agent", config=my_config):
         model=cfg.model,
         description=cfg.description,
         tools=cfg.tools,
-        hosted_tools=[get_web_search_tool],  # SDK-specific - stays in Python
+        hosted_tools=[get_web_search_tool],  # web search is built in Python
     ))
 ```
+
+### Hosted tools (code interpreter)
+
+OpenAI's hosted tools run on OpenAI's servers, not in your process. List the ones an agent uses under `hosted_tools:` — by name, or as a mapping with `name` and the tool's `config`. Code interpreter is declarable today; with no `container_id` the API creates a container automatically, so the agent can compute over data and draw plots without you running a sandbox.
+
+```yaml
+agents:
+  analyst:
+    model: gpt-4o
+    description: Computes over data and plots it
+    hosted_tools:
+      - name: code_interpreter
+        config:
+          memory_limit: 4g              # 1g | 4g | 16g | 64g
+          file_ids: [file-abc123]       # uploaded files the code can read
+          network_policy:
+            type: allowlist             # or: disabled
+            allowed_domains: [pypi.org]
+  quick_calc:
+    model: gpt-4o-mini
+    description: Does arithmetic in a sandbox
+    hosted_tools:
+      - code_interpreter                # automatically created container, API defaults
+```
+
+```python
+cfg = catalog.get("analyst")
+register_agent(AgentDefinition(
+    name="analyst",
+    model=cfg.model,
+    description=cfg.description,
+    instructions="Analyse the data you are given.",
+    hosted_tools=cfg.build_hosted_tools(),  # [CodeInterpreterTool(...)]
+))
+```
+
+| Setting | Meaning |
+|---------|---------|
+| `container_id` | Run in an existing container instead of an automatically created one. Cannot be combined with the three settings below. |
+| `file_ids` | Uploaded files made available to the code. |
+| `memory_limit` | Container memory: `1g`, `4g`, `16g` or `64g`. |
+| `network_policy` | `type: disabled`, or `type: allowlist` with `allowed_domains`. |
+| `allowed_callers` | Contexts the model may call the tool from: `direct`, `programmatic`. |
+
+Settings are validated into `CodeInterpreterSettings` when the catalog loads. An unknown hosted tool name, an unknown setting or an invalid value fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry (`Agent 'analyst' hosted_tools[0] (code_interpreter) has an invalid 'memory_limit' ...`). Hosted tools built in Python and passed to `AgentDefinition(hosted_tools=...)` work as before, and the two can be combined in one list.
 
 ### API reference
 
@@ -1629,6 +1674,7 @@ sinan_agentic_core/
 │   ├── agent_registry.py       # AgentDefinition + registry
 │   ├── agent_factory.py        # create_agent_from_registry()
 │   ├── capability_registry.py  # @register_capability + named capability factories
+│   ├── hosted_tools.py         # hosted tools declarable in agents.yaml (code interpreter)
 │   ├── tool_catalog.py         # YAML-driven tool catalog + MCP exposure flags
 │   ├── tool_registry.py        # ToolDefinition + registry
 │   └── guardrail_registry.py

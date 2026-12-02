@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from agents import RunContextWrapper
+from agents import CodeInterpreterTool, RunContextWrapper
 from pydantic import ValidationError
 
 from sinan_agentic_core.core.capabilities import Capability
@@ -39,6 +39,10 @@ from sinan_agentic_core.registry.capability_registry import (
     CapabilityNotFoundError,
     get_capability_registry,
     register_capability,
+)
+from sinan_agentic_core.registry.hosted_tools import (
+    CodeInterpreterNetworkPolicy,
+    CodeInterpreterSettings,
 )
 
 # ---------------------------------------------------------------------------
@@ -1453,4 +1457,171 @@ class TestDeclaredModelSettings:
                     effort: hihg
             """))
         with pytest.raises(ValueError, match=r"Agent 'extractor'.*'effort'"):
+            load_agent_catalog(path)
+
+
+# ---------------------------------------------------------------------------
+# hosted_tools: key
+# ---------------------------------------------------------------------------
+
+
+class TestHostedTools:
+    ENTRY = {"model": "gpt-4o", "description": "Analyses data"}
+
+    def _catalog(self, hosted_tools: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={}, raw_agents={"analyst": {**self.ENTRY, "hosted_tools": hosted_tools}}
+        )
+
+    def test_nothing_declared_builds_no_hosted_tools(self) -> None:
+        entry = AgentCatalog(tool_groups={}, raw_agents={"analyst": dict(self.ENTRY)}).get(
+            "analyst"
+        )
+
+        assert entry.hosted_tools == []
+        assert entry.build_hosted_tools() == []
+
+    def test_a_null_list_declares_none(self) -> None:
+        assert self._catalog(None).get("analyst").hosted_tools == []
+
+    def test_the_name_alone_declares_code_interpreter_with_defaults(self) -> None:
+        entry = self._catalog(["code_interpreter"]).get("analyst")
+
+        assert entry.hosted_tools == [CodeInterpreterSettings()]
+
+    def test_a_mapping_carries_typed_settings(self) -> None:
+        entry = self._catalog(
+            [
+                {
+                    "name": "code_interpreter",
+                    "config": {
+                        "memory_limit": "4g",
+                        "file_ids": ["file-a"],
+                        "network_policy": {"type": "allowlist", "allowed_domains": ["pypi.org"]},
+                    },
+                }
+            ]
+        ).get("analyst")
+
+        (settings,) = entry.hosted_tools
+        assert isinstance(settings, CodeInterpreterSettings)
+        assert settings.memory_limit == "4g"
+        assert settings.file_ids == ("file-a",)
+        assert settings.network_policy == CodeInterpreterNetworkPolicy(
+            type="allowlist", allowed_domains=("pypi.org",)
+        )
+
+    def test_a_mapping_with_a_null_config_uses_defaults(self) -> None:
+        entry = self._catalog([{"name": "code_interpreter", "config": None}]).get("analyst")
+
+        assert entry.hosted_tools == [CodeInterpreterSettings()]
+
+    def test_build_hosted_tools_returns_the_configured_sdk_tool(self) -> None:
+        entry = self._catalog(
+            [{"name": "code_interpreter", "config": {"container_id": "cntr_123"}}]
+        ).get("analyst")
+
+        (tool,) = entry.build_hosted_tools()
+        assert isinstance(tool, CodeInterpreterTool)
+        assert tool.tool_config == {"type": "code_interpreter", "container": "cntr_123"}
+
+    def test_two_resolved_entries_do_not_share_a_list(self) -> None:
+        catalog = self._catalog(["code_interpreter"])
+
+        first = catalog.get("analyst")
+        first.hosted_tools.clear()
+
+        assert catalog.get("analyst").hosted_tools == [CodeInterpreterSettings()]
+
+    def test_an_unknown_hosted_tool_fails_the_load_naming_agent_and_entry(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Agent 'analyst' hosted_tools\[1\] names unknown hosted tool 'code_interpeter'"
+            r".*Available: code_interpreter",
+        ):
+            self._catalog(["code_interpreter", "code_interpeter"])
+
+    @pytest.mark.parametrize(
+        ("config", "message"),
+        [
+            ({"memory_limit": "2g"}, r"has an invalid 'memory_limit'.*'2g'"),
+            ({"memroy_limit": "4g"}, r"has an invalid 'memroy_limit'"),
+            (
+                {"network_policy": {"type": "allowlist"}},
+                r"has an invalid 'network_policy'.*allowed_domains",
+            ),
+            (
+                {"container_id": "cntr_123", "memory_limit": "4g"},
+                r"is invalid: .*cannot be combined with container_id",
+            ),
+            ("4g", r"is invalid: .*dictionary"),
+        ],
+    )
+    def test_invalid_settings_fail_the_load_naming_agent_and_entry(
+        self, config: Any, message: str
+    ) -> None:
+        with pytest.raises(
+            ValueError, match=rf"Agent 'analyst' hosted_tools\[0\] \(code_interpreter\) {message}"
+        ):
+            self._catalog([{"name": "code_interpreter", "config": config}])
+
+    @pytest.mark.parametrize(
+        ("hosted_tools", "message"),
+        [
+            ("code_interpreter", r"Agent 'analyst' has invalid 'hosted_tools'.*got str"),
+            ([{"config": {}}], r"hosted_tools\[0\] is missing the required 'name' key"),
+            (
+                [{"name": "code_interpreter", "settings": {}}],
+                r"hosted_tools\[0\] has unknown keys \['settings'\]",
+            ),
+            ([42], r"hosted_tools\[0\] must be a hosted tool name or mapping, got int"),
+            (
+                [{"name": ["code_interpreter"]}],
+                r"hosted_tools\[0\] has a 'name' that is not a string",
+            ),
+        ],
+    )
+    def test_a_malformed_list_fails_the_load_naming_agent_and_entry(
+        self, hosted_tools: Any, message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            self._catalog(hosted_tools)
+
+    def test_loads_from_yaml(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  analyst:
+                    model: gpt-4o
+                    description: Analyses data
+                    hosted_tools:
+                      - name: code_interpreter
+                        config:
+                          memory_limit: 16g
+                  quick_calc:
+                    model: gpt-4o-mini
+                    description: Does arithmetic
+                    hosted_tools:
+                      - code_interpreter
+            """))
+        catalog = load_agent_catalog(path)
+
+        (analyst_tool,) = catalog.get("analyst").build_hosted_tools()
+        (quick_tool,) = catalog.get("quick_calc").build_hosted_tools()
+        assert isinstance(analyst_tool, CodeInterpreterTool)
+        assert analyst_tool.tool_config["container"] == {"type": "auto", "memory_limit": "16g"}
+        assert isinstance(quick_tool, CodeInterpreterTool)
+        assert quick_tool.tool_config["container"] == {"type": "auto"}
+
+    def test_an_invalid_entry_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  analyst:
+                    model: gpt-4o
+                    description: Analyses data
+                    hosted_tools:
+                      - web_crawler
+            """))
+        with pytest.raises(ValueError, match=r"Agent 'analyst' hosted_tools\[0\].*'web_crawler'"):
             load_agent_catalog(path)
