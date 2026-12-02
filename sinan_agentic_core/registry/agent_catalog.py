@@ -797,8 +797,9 @@ class AgentCatalog:
                 does not accept, when the ``defaults:`` block is not a mapping,
                 when it or an agent declares an ``effort``, ``verbosity`` or
                 ``reasoning_summary`` the model does not accept, an agent's
-                ``knowledge`` is not a list of scope names, an agent's ``tools`` is not a list of tool
-                names, ``{group: name}`` or ``{tool: name, when: dot.path}``
+                ``knowledge`` is not a list of scope names, an agent's ``tools``
+                is not a list of tool names, ``{group: name}`` or
+                ``{tool: name, when: dot.path}``
                 mappings, an agent's ``capabilities`` is not a list
                 of capability names or ``name``/``config`` mappings, an
                 agent's ``hosted_tools`` is not a list of hosted tool names or
@@ -1122,7 +1123,8 @@ def load_agent_catalog(
             ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
             or ``tool_rules``, when the ``defaults:`` block is not a mapping,
             when it or an agent declares an invalid ``effort``, ``verbosity``
-            or ``reasoning_summary``, an agent's ``tools`` list is malformed, an agent's ``hosted_tools`` is malformed,
+            or ``reasoning_summary``, an agent's ``tools`` list is malformed, an
+            agent's ``hosted_tools`` is malformed,
             names an unknown hosted tool or carries invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
             block is invalid, an agent's ``when`` is not a dot-path string, an
