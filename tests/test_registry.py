@@ -1,6 +1,7 @@
 """Tests for agent, tool, and guardrail registries."""
 
 import copy
+import logging
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -191,6 +192,21 @@ class TestAgentRegistry:
         got = get_agent_registry().get("_global_helper_agent")
         assert got is not None
         assert got.name == "_global_helper_agent"
+
+
+class TestResolveHandoffs:
+    def test_registered_names_resolve_in_declared_order(self):
+        reg = AgentRegistry()
+        reg.register(AgentDefinition(name="a", description="d", instructions="i"))
+        reg.register(AgentDefinition(name="b", description="d", instructions="i"))
+        assert reg.resolve_handoffs(["b", "a"]) == ["b", "a"]
+
+    def test_unknown_names_are_logged_and_skipped(self, caplog):
+        reg = AgentRegistry()
+        reg.register(AgentDefinition(name="a", description="d", instructions="i"))
+        with caplog.at_level(logging.WARNING):
+            assert reg.resolve_handoffs(["missing", "a"]) == ["a"]
+        assert "Handoff agent 'missing' not found in registry" in caplog.text
 
 
 class TestAgentRegistryOwnsItsMap:
@@ -1031,6 +1047,44 @@ class TestAgentFactory:
         (code_interpreter,) = [t for t in agent.tools if isinstance(t, CodeInterpreterTool)]
         assert code_interpreter.tool_config["container"] == {"type": "auto"}
         assert python_tool in agent.tools
+
+    def test_declared_handoffs_reach_the_agent(self):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_handoff_target",
+                description="target",
+                instructions="You take over",
+                model="gpt-4o",
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_handoff_source",
+                description="source",
+                instructions="You hand off",
+                handoffs=["_handoff_target", "__missing_handoff__"],
+            )
+        )
+
+        agent = create_agent_from_registry("_handoff_source", model_override="gpt-4.1")
+
+        (handoff,) = agent.handoffs
+        assert handoff.name == "_handoff_target"
+        assert handoff.instructions == "You take over"
+        assert handoff.model == "gpt-4o"
+
+    def test_agent_without_handoffs_hands_off_to_nobody(self):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        get_agent_registry().register(
+            AgentDefinition(name="_no_handoff_agent", description="d", instructions="i")
+        )
+
+        assert create_agent_from_registry("_no_handoff_agent").handoffs == []
 
 
 # -- AgentFactory guardrail wiring ---------------------------------------------
