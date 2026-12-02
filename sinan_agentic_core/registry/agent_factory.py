@@ -27,6 +27,7 @@ from agents import Agent, Tool
 from ..core.code_interpreter import request_code_interpreter_outputs
 from ..core.model_settings import apply_declared_model_settings
 from ..core.run_config import build_run_config
+from .agent_instructions import bind_instructions
 from .agent_registry import AgentDefinition, get_agent_registry
 from .guardrail_registry import attach_tool_input_guardrails, get_guardrail_registry
 from .hosted_tools import resolve_hosted_tools
@@ -40,7 +41,10 @@ def create_agent_from_registry(
 ) -> Agent:
     """Build an Agent instance from registry definitions.
 
-    Looks up the AgentDefinition by name, resolves its tool references through
+    Looks up the AgentDefinition by name, binds its instructions through
+    :func:`bind_instructions` — a callable is resolved against the definition,
+    as ``BaseAgentRunner`` resolves it, each time the SDK asks for the system
+    prompt — resolves its tool references through
     :func:`resolve_agent_tools` — a registered agent named in ``tools`` built
     here too and wrapped with ``as_tool()`` on the terms
     :func:`sub_agent_tool_kwargs` reads off its definition — its hosted tools
@@ -141,7 +145,7 @@ def create_agent_from_registry(
 
     agent_kwargs: dict[str, Any] = {
         "name": agent_def.name,
-        "instructions": agent_def.instructions,
+        "instructions": bind_instructions(agent_def),
         "model": model_override or agent_def.model,
         "tools": tools,
         "input_guardrails": guardrails.input_guardrails,
