@@ -91,11 +91,67 @@ class TestToolCatalog:
         catalog = ToolCatalog(raw_tools={})
         assert catalog.list_tools() == []
 
-    def test_get_rejects_an_unrecognized_tool_key(self):
-        """A key tools.yaml does not define fails on resolve, not silently."""
-        catalog = ToolCatalog(raw_tools={"search": {"description": "d", "categry": "graph"}})
-        with pytest.raises(ValidationError, match="categry"):
-            catalog.get("search")
+
+# ---------------------------------------------------------------------------
+# ToolCatalog validates every entry at load
+# ---------------------------------------------------------------------------
+
+
+class TestToolCatalogValidatesEntriesAtLoad:
+    """A bad entry fails the construction, naming the tool and the offending key."""
+
+    def test_an_unrecognized_tool_key_names_the_tool_and_the_key(self):
+        with pytest.raises(ValueError, match=r"Tool 'search' has an invalid 'categry'"):
+            ToolCatalog(raw_tools={"search": {"description": "d", "categry": "graph"}})
+
+    def test_a_value_of_the_wrong_type_names_the_tool_and_the_key(self):
+        with pytest.raises(
+            ValueError, match=r"Tool 'search' has an invalid 'description'.*\(got 42\)"
+        ):
+            ToolCatalog(raw_tools={"search": {"description": 42}})
+
+    def test_an_unrecognized_mcp_key_names_the_nested_path(self):
+        """``mcp: {exposed: true}`` would leave the tool unexposed, silently."""
+        with pytest.raises(ValueError, match=r"Tool 'search' has an invalid 'mcp\.exposed'"):
+            ToolCatalog(raw_tools={"search": {"mcp": {"exposed": True}}})
+
+    def test_a_malformed_expose_names_the_nested_path(self):
+        with pytest.raises(ValueError, match=r"Tool 'search' has an invalid 'mcp\.expose'"):
+            ToolCatalog(raw_tools={"search": {"mcp": {"expose": "maybe"}}})
+
+    def test_a_non_mapping_entry_names_the_tool(self):
+        """A bare string used to surface as a ``TypeError`` from ``**raw``."""
+        with pytest.raises(ValueError, match=r"Tool 'search' is invalid"):
+            ToolCatalog(raw_tools={"search": "Search stuff"})  # type: ignore[dict-item]
+
+    def test_a_non_mapping_mcp_block_names_the_nested_key(self):
+        with pytest.raises(ValueError, match=r"Tool 'search' has an invalid 'mcp'"):
+            ToolCatalog(raw_tools={"search": {"mcp": True}})
+
+    def test_the_error_names_the_bad_tool_among_valid_ones(self):
+        with pytest.raises(ValueError, match=r"Tool 'read'"):
+            ToolCatalog(
+                raw_tools={
+                    "search": {"description": "fine"},
+                    "read": {"recovery_hints": "Try again"},
+                }
+            )
+
+    def test_the_pydantic_error_is_kept_as_the_cause(self):
+        with pytest.raises(ValueError) as excinfo:
+            ToolCatalog(raw_tools={"search": {"categry": "graph"}})
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_tools_block_that_is_not_a_mapping_names_the_block(self):
+        """The block itself fails the construction naming it, not an ``AttributeError``."""
+        with pytest.raises(
+            ValueError, match=r"The 'tools' block is invalid: Input should be a valid dictionary"
+        ) as excinfo:
+            ToolCatalog(raw_tools=["search"])  # type: ignore[arg-type]
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_null_tools_block_declares_no_tool(self):
+        assert ToolCatalog(raw_tools=None).list_tools() == []
 
 
 # ---------------------------------------------------------------------------
@@ -250,14 +306,6 @@ class TestEnrichRegistry:
             reg.register(t)
         return reg
 
-    def test_enrich_rejects_an_unrecognized_tool_key(self):
-        """Enrichment reads every entry, so a typo surfaces at startup."""
-        reg = self._make_registry(ToolDefinition(name="search", function=lambda: None))
-        catalog = ToolCatalog(raw_tools={"search": {"descriptions": "Search the graph"}})
-
-        with pytest.raises(ValidationError, match="descriptions"):
-            catalog.enrich_registry(reg)
-
     def test_yaml_overwrites_empty_decorator_fields(self):
         """YAML fills in metadata that the decorator left empty."""
         reg = self._make_registry(ToolDefinition(name="search", function=lambda: None))
@@ -409,6 +457,19 @@ class TestLoadToolCatalog:
         assert entry.description == "Search the graph"
         assert entry.recovery_hint == "Try different terms"
 
+    def test_an_invalid_entry_fails_the_load(self, tmp_path: Path):
+        """A typo fails ``load_tool_catalog()``, not the first ``get()`` that reads it."""
+        yaml_file = tmp_path / "tools.yaml"
+        yaml_file.write_text(textwrap.dedent("""\
+            tools:
+              search:
+                description: Search the graph
+                recovery_hints: Try different terms
+        """))
+
+        with pytest.raises(ValueError, match=r"Tool 'search' has an invalid 'recovery_hints'"):
+            load_tool_catalog(yaml_file)
+
     def test_missing_file_returns_empty(self, tmp_path: Path):
         catalog = load_tool_catalog(tmp_path / "nonexistent.yaml")
         assert catalog.list_tools() == []
@@ -419,11 +480,49 @@ class TestLoadToolCatalog:
         catalog = load_tool_catalog(yaml_file)
         assert catalog.list_tools() == []
 
-    def test_file_without_tools_key(self, tmp_path: Path):
+    @pytest.mark.parametrize("key", ["tool", "other_key"])
+    def test_an_unknown_top_level_key_fails_the_load(self, tmp_path: Path, key: str):
+        """A misspelt ``tool:`` fails the load naming the file and the key, not loads empty."""
         yaml_file = tmp_path / "tools.yaml"
-        yaml_file.write_text("other_key: value\n")
-        catalog = load_tool_catalog(yaml_file)
-        assert catalog.list_tools() == []
+        yaml_file.write_text(f"{key}: {{}}\n")
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Tools file '{yaml_file}' has an invalid '{key}': "
+            r"Extra inputs are not permitted \(got \{\}\)",
+        ) as excinfo:
+            load_tool_catalog(yaml_file)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    @pytest.mark.parametrize("content", ["- search\n", "false\n", "0\n"])
+    def test_a_root_that_is_not_a_mapping_fails_the_load(self, tmp_path: Path, content: str):
+        """A list or falsy scalar root fails naming the file, not an ``AttributeError``."""
+        yaml_file = tmp_path / "tools.yaml"
+        yaml_file.write_text(content)
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Tools file '{yaml_file}' is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            load_tool_catalog(yaml_file)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_list_tools_block_fails_the_load(self, tmp_path: Path):
+        """``tools: [x]`` fails ``load_tool_catalog()`` naming the block."""
+        yaml_file = tmp_path / "tools.yaml"
+        yaml_file.write_text("tools: [search]\n")
+
+        with pytest.raises(
+            ValueError, match=r"The 'tools' block is invalid: Input should be a valid dictionary"
+        ) as excinfo:
+            load_tool_catalog(yaml_file)
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_null_tools_block_declares_no_tool(self, tmp_path: Path):
+        """``tools:`` left empty declares no tool."""
+        yaml_file = tmp_path / "tools.yaml"
+        yaml_file.write_text("tools:\n")
+        assert load_tool_catalog(yaml_file).list_tools() == []
 
     def test_enrich_from_loaded_file(self, tmp_path: Path):
         """End-to-end: load YAML, enrich registry, verify."""

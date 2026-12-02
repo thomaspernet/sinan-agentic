@@ -16,6 +16,7 @@ from agents import (
     function_tool,
     tool_input_guardrail,
 )
+from openai.types.shared import Reasoning
 from pydantic import BaseModel
 
 from sinan_agentic_core.core.output_recovery import recover_invalid_final_output
@@ -1605,93 +1606,141 @@ class TestGuardrailTripwireReachesEveryChatFunction:
         assert reports.count(reports[0]) == len(reports)
 
 
+def _chat_module():
+    import sys
+
+    return sys.modules["sinan_agentic_core.services.chat"]
+
+
+async def _agent_the_chat_sdk_ran(entry_point, *, agent=None, **kwargs):
+    """Run one turn through *entry_point*; return the agent handed to the SDK."""
+    chat_mod = _chat_module()
+    session = AgentSession(session_id="test")
+
+    with (
+        patch.object(chat_mod, "create_agent_from_registry", return_value=Agent(name="cached")),
+        patch.object(chat_mod, "Runner") as mock_runner,
+    ):
+        mock_runner.run = AsyncMock(return_value=_run_result())
+        mock_runner.run_streamed = Mock(return_value=_streamed_result())
+
+        call_kwargs: dict[str, Any] = {"session": session, **kwargs}
+        if agent is None:
+            call_kwargs["agent_name"] = "cached"
+        else:
+            call_kwargs["agent"] = agent
+
+        outcome = entry_point(chat_mod, "Hi", **call_kwargs)
+        if hasattr(outcome, "__aiter__"):
+            [event async for event in outcome]
+        else:
+            await outcome
+
+        # Two of the three entry points run through Runner.run and the
+        # third through Runner.run_streamed; only one is ever called.
+        call = mock_runner.run_streamed.call_args or mock_runner.run.call_args
+    return call.kwargs["starting_agent"]
+
+
+CHAT_ENTRY_POINTS = [
+    pytest.param(lambda mod, msg, **kw: mod.chat(msg, **kw), id="chat"),
+    pytest.param(lambda mod, msg, **kw: mod.chat_with_hooks(msg, **kw), id="chat_with_hooks"),
+    pytest.param(lambda mod, msg, **kw: mod.chat_streamed(msg, **kw), id="chat_streamed"),
+]
+
+
 class TestThePromptCacheKeyReachesTheChatEntryPoints:
     """A caller pins the cache shard; all three entry points route the turn to it."""
 
     KEY = "tenant-7"
 
-    @staticmethod
-    def _get_chat_module():
-        import sys
-
-        return sys.modules["sinan_agentic_core.services.chat"]
-
-    @classmethod
-    async def _agent_the_sdk_ran(cls, entry_point, *, agent=None, **kwargs):
-        """Run one turn through *entry_point*; return the agent handed to the SDK."""
-        chat_mod = cls._get_chat_module()
-        session = AgentSession(session_id="test")
-
-        with (
-            patch.object(chat_mod, "create_agent_from_registry", return_value=Agent(name="cached")),
-            patch.object(chat_mod, "Runner") as mock_runner,
-        ):
-            mock_runner.run = AsyncMock(return_value=_run_result())
-            mock_runner.run_streamed = Mock(return_value=_streamed_result())
-
-            call_kwargs: dict[str, Any] = {"session": session, **kwargs}
-            if agent is None:
-                call_kwargs["agent_name"] = "cached"
-            else:
-                call_kwargs["agent"] = agent
-
-            outcome = entry_point(chat_mod, "Hi", **call_kwargs)
-            if hasattr(outcome, "__aiter__"):
-                [event async for event in outcome]
-            else:
-                await outcome
-
-            # Two of the three entry points run through Runner.run and the
-            # third through Runner.run_streamed; only one is ever called.
-            call = mock_runner.run_streamed.call_args or mock_runner.run.call_args
-        return call.kwargs["starting_agent"]
-
-    ENTRY_POINTS = [
-        pytest.param(lambda mod, msg, **kw: mod.chat(msg, **kw), id="chat"),
-        pytest.param(lambda mod, msg, **kw: mod.chat_with_hooks(msg, **kw), id="chat_with_hooks"),
-        pytest.param(lambda mod, msg, **kw: mod.chat_streamed(msg, **kw), id="chat_streamed"),
-    ]
-
-    @pytest.mark.parametrize("entry_point", ENTRY_POINTS)
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
     async def test_a_registry_resolved_agent_carries_it(self, entry_point):
-        agent = await self._agent_the_sdk_ran(entry_point, prompt_cache_key=self.KEY)
+        agent = await _agent_the_chat_sdk_ran(entry_point, prompt_cache_key=self.KEY)
 
         assert agent.model_settings.extra_args == {"prompt_cache_key": self.KEY}
 
-    @pytest.mark.parametrize("entry_point", ENTRY_POINTS)
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
     async def test_a_pre_built_agent_carries_it_too(self, entry_point):
         """A caller's own agent runs on the same terms as a registry-resolved one."""
-        agent = await self._agent_the_sdk_ran(
+        agent = await _agent_the_chat_sdk_ran(
             entry_point, agent=Agent(name="prebuilt"), prompt_cache_key=self.KEY
         )
 
         assert agent.model_settings.extra_args == {"prompt_cache_key": self.KEY}
 
-    @pytest.mark.parametrize("entry_point", ENTRY_POINTS)
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
     async def test_the_callers_own_agent_is_not_mutated(self, entry_point):
         """The key lands on a clone, so the agent a caller reuses stays as declared."""
         caller_agent = Agent(name="prebuilt")
 
-        await self._agent_the_sdk_ran(entry_point, agent=caller_agent, prompt_cache_key=self.KEY)
+        await _agent_the_chat_sdk_ran(entry_point, agent=caller_agent, prompt_cache_key=self.KEY)
 
         assert caller_agent.model_settings.extra_args is None
 
-    @pytest.mark.parametrize("entry_point", ENTRY_POINTS)
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
     async def test_a_key_the_caller_already_set_wins(self, entry_point):
         caller_agent = Agent(
             name="prebuilt",
             model_settings=ModelSettings(extra_args={"prompt_cache_key": "caller-own"}),
         )
 
-        agent = await self._agent_the_sdk_ran(
+        agent = await _agent_the_chat_sdk_ran(
             entry_point, agent=caller_agent, prompt_cache_key=self.KEY
         )
 
         assert agent.model_settings.extra_args == {"prompt_cache_key": "caller-own"}
 
-    @pytest.mark.parametrize("entry_point", ENTRY_POINTS)
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
     async def test_a_turn_without_a_key_declares_no_extra_args(self, entry_point):
         """Left off, the SDK is free to generate its own key for the run."""
-        agent = await self._agent_the_sdk_ran(entry_point)
+        agent = await _agent_the_chat_sdk_ran(entry_point)
 
         assert agent.model_settings.extra_args is None
+
+
+class TestPerTurnEffortAndVerbosityReachTheChatEntryPoints:
+    """A turn picks effort or answer length without restating the agent's settings."""
+
+    @staticmethod
+    def _declared_agent() -> Agent:
+        return Agent(
+            name="declared",
+            model_settings=ModelSettings(
+                reasoning=Reasoning(effort="low", summary="auto"), verbosity="low", timeout=30.0
+            ),
+        )
+
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
+    async def test_a_turn_effort_replaces_only_the_effort(self, entry_point):
+        agent = await _agent_the_chat_sdk_ran(
+            entry_point, agent=self._declared_agent(), effort="high"
+        )
+
+        assert agent.model_settings.reasoning == Reasoning(effort="high", summary="auto")
+        assert agent.model_settings.verbosity == "low"
+        assert agent.model_settings.timeout == 30.0
+
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
+    async def test_a_turn_verbosity_replaces_only_the_verbosity(self, entry_point):
+        agent = await _agent_the_chat_sdk_ran(
+            entry_point, agent=self._declared_agent(), verbosity="high"
+        )
+
+        assert agent.model_settings.verbosity == "high"
+        assert agent.model_settings.reasoning == Reasoning(effort="low", summary="auto")
+
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
+    async def test_a_registry_resolved_agent_takes_them_too(self, entry_point):
+        agent = await _agent_the_chat_sdk_ran(entry_point, effort="medium", verbosity="low")
+
+        assert agent.model_settings.reasoning == Reasoning(effort="medium")
+        assert agent.model_settings.verbosity == "low"
+
+    @pytest.mark.parametrize("entry_point", CHAT_ENTRY_POINTS)
+    async def test_the_callers_own_agent_is_not_mutated(self, entry_point):
+        caller_agent = self._declared_agent()
+
+        await _agent_the_chat_sdk_ran(entry_point, agent=caller_agent, effort="high")
+
+        assert caller_agent.model_settings.reasoning == Reasoning(effort="low", summary="auto")

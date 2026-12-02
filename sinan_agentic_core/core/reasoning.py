@@ -1,8 +1,9 @@
 """What a model says about its own thinking, as stream events.
 
-A reasoning model narrates its work only when the caller asks for it —
-``Reasoning(summary=...)`` in the run's ``model_settings``. When it does, the
-narration arrives in parts, one thought per part.
+A reasoning model narrates its work only when the agent asks for it — a
+declared ``reasoning_summary``, or ``Reasoning(summary=...)`` in the run's
+``model_settings``. When it does, the narration arrives in parts, one thought
+per part.
 
 Both streaming paths — ``BaseAgentRunner._execute_streamed`` and
 ``services.chat.chat_streamed`` — report it through the builders here, so the

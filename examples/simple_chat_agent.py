@@ -13,13 +13,12 @@ from datetime import datetime
 
 # Ensure OpenAI API key is set
 # export OPENAI_API_KEY="your-key"
-from agents import Agent, Runner, function_tool
+from agents import Runner, function_tool
 
 from sinan_agentic_core import (
     AgentDefinition,
     AgentSession,
-    get_agent_registry,
-    get_tool_registry,
+    create_agent_from_registry,
     register_agent,
     register_tool,
 )
@@ -99,25 +98,10 @@ register_agent(assistant_agent)
 async def run_chat():
     """Run an interactive chat session with the agent."""
 
-    # Get registries
-    agent_registry = get_agent_registry()
-    tool_registry = get_tool_registry()
-
-    # Get agent definition
-    agent_def = agent_registry.get("assistant")
-    if not agent_def:
-        raise ValueError("Agent 'assistant' not found in registry")
-
-    # Build list of actual tool functions
-    tools = tool_registry.get_tool_functions(agent_def.tools)
-
-    # Create the SDK Agent
-    agent = Agent(
-        name=agent_def.name,
-        instructions=agent_def.instructions,
-        model=agent_def.model,
-        tools=tools,
-    )
+    # Build the SDK Agent from its registered definition: its tools, its model,
+    # and its instructions resolved against the definition, so a callable such
+    # as InstructionBuilder.callable() works here as well as static text.
+    agent = create_agent_from_registry("assistant")
 
     # Create session for conversation history
     session = AgentSession(session_id="chat-session-1")

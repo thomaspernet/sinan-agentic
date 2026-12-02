@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 from agents import ModelRetryBackoffSettings, ModelRetrySettings
 from agents.retry import ModelRetryAdvice, ModelRetryNormalizedError, RetryPolicyContext
-from openai import APIConnectionError
 from pydantic import ValidationError
 
 from sinan_agentic_core.core.model_retry import (
@@ -16,6 +15,7 @@ from sinan_agentic_core.core.model_retry import (
     RetryTrigger,
     build_model_retry_settings,
 )
+from tests.conftest import make_connection_error
 
 
 def _policy_context(
@@ -111,7 +111,7 @@ class TestPolicyBehavior:
     async def test_network_error_trigger_retries_connection_failures(self) -> None:
         policy = ModelRetryConfig(retry_on=[RetryTrigger.NETWORK_ERROR]).build().policy
         context = _policy_context(
-            APIConnectionError(request=None),
+            make_connection_error(),
             normalized=ModelRetryNormalizedError(is_network_error=True),
         )
 
@@ -156,7 +156,7 @@ class TestPolicyBehavior:
             .policy
         )
         context = _policy_context(
-            APIConnectionError(request=None),
+            make_connection_error(),
             normalized=ModelRetryNormalizedError(is_network_error=True),
         )
 

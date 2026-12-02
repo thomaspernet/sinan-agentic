@@ -7,7 +7,6 @@ Also retains run_agent() for backward compatibility.
 """
 
 import copy
-import inspect
 import logging
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -30,21 +29,27 @@ from ..llm import resolve_openai_client
 from ..models import outputs as output_models
 from ..models.context import AgentContext
 from ..registry import get_agent_registry, get_guardrail_registry, get_tool_registry
+from ..registry.agent_instructions import resolve_instructions
 from ..registry.agent_registry import AgentDefinition
 from ..registry.guardrail_registry import (
     GuardrailCategory,
     ResolvedGuardrails,
     attach_tool_input_guardrails,
 )
+from ..registry.hosted_tools import resolve_hosted_tools
+from ..registry.sub_agent_tools import resolve_agent_tools, sub_agent_tool_kwargs
 from ..session import AgentSession, ConversationHistory
 from ..utils.turn_budget_context import set_turn_budget
 from .capabilities import Capability
-from .errors import structured_tool_error
+from .code_interpreter import request_code_interpreter_outputs
 from .model_retry import build_model_retry_settings
 from .model_settings import (
     PROMPT_CACHE_KEY_FIELD,
+    ReasoningEffort,
+    Verbosity,
     apply_declared_model_settings,
     apply_prompt_cache_key,
+    apply_run_model_settings,
 )
 from .output_recovery import (
     build_output_schema,
@@ -60,6 +65,7 @@ from .reasoning import (
 from .run_config import build_model_input_filter, tool_input_pre_approval
 from .run_errors import FALLBACK_RECOVERABLE_KINDS, classify_run_error
 from .stream_preview import tool_output_preview
+from .tool_call_events import tool_call_name, tool_call_stream_events
 from .tool_error_recovery import ToolErrorRecovery, build_tool_error_recovery
 from .turn_budget import TurnBudget
 from .turn_budget_tool import request_extension_tool
@@ -110,8 +116,8 @@ class BaseAgentRunner:
         # per summary part. The streamed path delivers this as events while the
         # run is happening; the non-streaming paths hand back only
         # ``final_output``, so this is where their reasoning survives. Rebuilt
-        # from scratch by every run, and empty unless the caller asked for a
-        # summary via ``model_settings``.
+        # from scratch by every run, and empty unless the agent asked for a
+        # summary — a declared ``reasoning_summary`` or ``model_settings``.
         self.last_reasoning: list[str] = []
 
         self.tool_map = self.tool_registry.get_all_functions()
@@ -165,18 +171,32 @@ class BaseAgentRunner:
         model_settings_override: ModelSettings | None = None,
         capabilities: list[Capability] | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Agent:
         """Create an agent instance with proper tools and configuration.
+
+        The agent's model settings are layered, most specific last: what the
+        agent declares (``effort``, ``verbosity``, ``reasoning_summary``,
+        ``model_retry``, ``model_timeout``), then what the application supplies
+        (``model_settings_fn`` or *model_settings_override*) field by field, then
+        this call's own *effort* and *verbosity*. An agent carrying a code
+        interpreter also asks for the call's outputs, so its logs and images
+        reach the stream.
 
         Args:
             agent_name: Name of registered agent to create
             context: Context for dynamic instruction generation
             model_override: If set, replaces the agent definition's model.
             model_settings_override: If set, replaces the computed model settings.
+                Declared settings still apply beneath it, field by field.
             capabilities: Cloned per-run capabilities to expose tools from.
                 If None, falls back to ``agent_def.capabilities`` (no clone).
             prompt_cache_key: Prompt-cache shard this agent's model calls route
                 to. Left off, the provider shards by whatever the SDK generates.
+            effort: Reasoning effort for this agent only, replacing whatever it
+                declared or was supplied. Sub-agents and handoffs keep their own.
+            verbosity: Answer length for this agent only, on the same terms.
 
         Returns:
             Configured Agent instance
@@ -187,10 +207,9 @@ class BaseAgentRunner:
         agent_def = self._get_agent_definition(agent_name)
         ctx_wrapper = RunContextWrapper(context)
 
-        instructions = await self._build_instructions(agent_def, ctx_wrapper)
+        instructions = await resolve_instructions(agent_def, ctx_wrapper)
         agent_tools = await self._build_tools(agent_def.tools, context, prompt_cache_key)
-        hosted = self._build_hosted_tools(agent_def.hosted_tools)
-        agent_tools.extend(hosted)
+        agent_tools.extend(resolve_hosted_tools(agent_def.hosted_tools))
         for cap in capabilities or agent_def.capabilities:
             agent_tools.extend(cap.tools())
         agent_guardrails = self.guardrail_registry.resolve(agent_def.guardrails)
@@ -210,8 +229,15 @@ class BaseAgentRunner:
             model_settings,
             model_retry=agent_def.model_retry,
             model_timeout=agent_def.model_timeout,
+            effort=agent_def.effort,
+            verbosity=agent_def.verbosity,
+            reasoning_summary=agent_def.reasoning_summary,
+        )
+        model_settings = apply_run_model_settings(
+            model_settings, effort=effort, verbosity=verbosity
         )
         model_settings = apply_prompt_cache_key(model_settings, prompt_cache_key)
+        model_settings = request_code_interpreter_outputs(model_settings, agent_tools)
 
         effective_model = model_override or agent_def.model
 
@@ -258,6 +284,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run an agent and return its final_output directly.
 
@@ -293,6 +321,13 @@ class BaseAgentRunner:
                 provider's cached prefix only when they share a key. Left off,
                 the provider shards by whatever the SDK generates — which is
                 nothing at all for an Azure client.
+            effort: Reasoning effort for this run, replacing the one the agent
+                declared or the application supplied. Every other setting —
+                verbosity, reasoning summary, retry, timeout — stays as it was.
+                Applies to the agent being run; sub-agents and handoffs keep
+                their own declarations.
+            verbosity: Answer length for this run, on the same terms as
+                *effort*.
 
         Returns:
             Agent's final_output (dataclass, dict, or string)
@@ -333,6 +368,8 @@ class BaseAgentRunner:
                 model_override=model_override,
                 model_settings_override=model_settings_override,
                 prompt_cache_key=prompt_cache_key,
+                effort=effort,
+                verbosity=verbosity,
             )
         elif fallback_on_overflow:
             return await self._execute_with_fallback(
@@ -346,6 +383,8 @@ class BaseAgentRunner:
                 model_override=model_override,
                 model_settings_override=model_settings_override,
                 prompt_cache_key=prompt_cache_key,
+                effort=effort,
+                verbosity=verbosity,
             )
         else:
             return await self._execute_basic(
@@ -358,6 +397,8 @@ class BaseAgentRunner:
                 model_override=model_override,
                 model_settings_override=model_settings_override,
                 prompt_cache_key=prompt_cache_key,
+                effort=effort,
+                verbosity=verbosity,
             )
 
     async def _execute_basic(
@@ -371,6 +412,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run agent via Runner.run() and return final_output."""
         capabilities = capabilities or []
@@ -382,6 +425,8 @@ class BaseAgentRunner:
             model_settings_override=model_settings_override,
             capabilities=capabilities,
             prompt_cache_key=prompt_cache_key,
+            effort=effort,
+            verbosity=verbosity,
         )
 
         logger.info(f"Running agent: {agent_name}")
@@ -425,6 +470,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run agent with automatic fallback on context overflow.
 
@@ -447,6 +494,8 @@ class BaseAgentRunner:
             model_settings_override=model_settings_override,
             capabilities=capabilities,
             prompt_cache_key=prompt_cache_key,
+            effort=effort,
+            verbosity=verbosity,
         )
 
         collecting = _CollectingSessionWrapper(session)
@@ -492,7 +541,7 @@ class BaseAgentRunner:
             )
 
             ctx_wrapper = RunContextWrapper(context)
-            instructions = await self._build_instructions(agent_def, ctx_wrapper)
+            instructions = await resolve_instructions(agent_def, ctx_wrapper)
 
             # NOTE: a declared tool_output_trim does not reach this prompt. The
             # SDK applies the filter through RunConfig.call_model_input_filter,
@@ -554,6 +603,16 @@ class BaseAgentRunner:
             # the one model call of the run routed to a different cache shard.
             if prompt_cache_key is not None:
                 kwargs[PROMPT_CACHE_KEY_FIELD] = prompt_cache_key
+            # NOTE: effort and verbosity reach every other branch through the
+            # agent's ModelSettings. This branch bypasses the SDK, so it reads
+            # them off the built agent — declared, supplied and per-run choices
+            # already layered — and names the chat.completions parameters
+            # directly. A reasoning summary has no chat.completions counterpart.
+            reasoning = agent.model_settings.reasoning
+            if reasoning is not None and reasoning.effort is not None:
+                kwargs["reasoning_effort"] = reasoning.effort
+            if agent.model_settings.verbosity is not None:
+                kwargs["verbosity"] = agent.model_settings.verbosity
             if output_schema is not None:
                 kwargs["response_format"] = {
                     "type": "json_schema",
@@ -608,6 +667,8 @@ class BaseAgentRunner:
         model_override: str | None = None,
         model_settings_override: ModelSettings | None = None,
         prompt_cache_key: str | None = None,
+        effort: ReasoningEffort | None = None,
+        verbosity: Verbosity | None = None,
     ) -> Any:
         """Run agent with token-level streaming via Runner.run_streamed().
 
@@ -623,20 +684,33 @@ class BaseAgentRunner:
             {"event": "reasoning",          "data": {"summary": ["...", "..."]}}
             {"event": "tool_call",          "data": {"tool": "...", "message": "..."}}
             {"event": "tool_output",        "data": {"output": "..."}}
+            {"event": "code_interpreter_image",
+             "data": {"url": "...", "call_id": "...", "container_id": "..."}}
             {"event": "message_output",     "data": {"text": "..."}}
             {"event": "agent_updated",      "data": {"agent": "..."}}
             {"event": "answer",             "data": {...}}
 
         The reasoning events carry what the model says about its own thinking,
-        and only appear when the caller asked for it — ``model_settings`` reaches
-        the agent untouched, so ``Reasoning(summary="auto")`` on a reasoning
-        model is what turns them on. A summary arrives in parts, one thought per
+        and only appear when the agent asked for it — a declared
+        ``reasoning_summary``, or ``Reasoning(summary="auto")`` in the settings
+        the application supplies, is what turns them on for a reasoning model. A summary arrives in parts, one thought per
         part: ``index`` is the part a delta belongs to, and the
         ``reasoning_part_added`` / ``reasoning_part_done`` pair brackets it, so a
         consumer rendering a step log knows where one thought ends and the next
         begins. The terminal ``reasoning`` event repeats every finished part —
         the same guarantee ``answer`` gives for the response text, so a consumer
         that dropped a fragment still ends up with exactly what was said.
+
+        A code interpreter step is reported under the tool name
+        ``code_interpreter``, in its ``tool_call`` event and in ``answer``'s
+        ``tools_called``. Its ``tool_call`` event also carries ``code`` — what
+        the model ran, ``None`` when the provider sent none — and the
+        ``call_id`` and ``container_id`` of the call. What the call produced
+        follows it in order: each text log as a ``tool_output`` event, and each
+        image as a ``code_interpreter_image`` event carrying the image's
+        ``url`` and the ``call_id`` and ``container_id`` of the call that drew
+        it. Fetching the image and placing it in the reply is the consuming
+        app's choice.
 
         The ``answer`` event owns its ``usage`` payload: it is a deep copy of the
         record kept as ``self.last_usage``, so editing it does not rewrite the
@@ -655,6 +729,8 @@ class BaseAgentRunner:
             model_settings_override=model_settings_override,
             capabilities=capabilities,
             prompt_cache_key=prompt_cache_key,
+            effort=effort,
+            verbosity=verbosity,
         )
 
         if input_text:
@@ -700,19 +776,10 @@ class BaseAgentRunner:
             elif event.type == "run_item_stream_event":
                 item = event.item
                 if item.type == "tool_call_item":
-                    raw = getattr(item, "raw_item", None)
-                    name = getattr(item, "name", None) or getattr(raw, "name", None) or "unknown"
-                    tools_called.append(name)
+                    tools_called.append(tool_call_name(item))
                     if on_event:
-                        on_event(
-                            {
-                                "event": "tool_call",
-                                "data": {
-                                    "tool": name,
-                                    "message": f"Calling {name.replace('_', ' ')}...",
-                                },
-                            }
-                        )
+                        for tool_event in tool_call_stream_events(item):
+                            on_event(tool_event)
                 elif item.type == "tool_call_output_item":
                     if on_event:
                         on_event(
@@ -852,27 +919,6 @@ class BaseAgentRunner:
             )
         return agent_def
 
-    async def _build_instructions(self, agent_def: Any, ctx_wrapper: RunContextWrapper[Any]) -> str:
-        """Build agent instructions, handling both static and dynamic.
-
-        Dynamic instructions follow the SDK's await-by-result rule: the callable
-        is invoked once and its result awaited when awaitable, so an ``async def``
-        builder — or a builder object with an async ``__call__`` — resolves to its
-        text instead of leaking a coroutine repr into the system prompt.
-
-        Args:
-            agent_def: Agent definition with instructions
-            ctx_wrapper: Context wrapper for dynamic instruction generation
-
-        Returns:
-            Processed instructions string
-        """
-        instructions = agent_def.instructions
-        if callable(instructions):
-            result = instructions(ctx_wrapper, agent_def)
-            instructions = await result if inspect.isawaitable(result) else result
-        return str(instructions)
-
     async def _build_tools(
         self, tool_names: list[str], context: Any, prompt_cache_key: str | None = None
     ) -> list[Any]:
@@ -890,43 +936,30 @@ class BaseAgentRunner:
         """
         agent_tools: list[Any] = []
 
-        for tool_name in tool_names:
-            if tool_name in self.tool_map:
-                agent_tools.append(self.tool_map[tool_name])
-                continue
-
-            agent_def = self.agent_registry.get(tool_name)
-            if agent_def is None:
-                logger.warning(f"Tool '{tool_name}' not found in tool or agent registry")
+        for entry in resolve_agent_tools(tool_names, self.tool_map, self.agent_registry):
+            if not isinstance(entry, AgentDefinition):
+                agent_tools.append(entry)
                 continue
 
             tool_agent = await self.create_agent(
-                agent_name=tool_name,
+                agent_name=entry.name,
                 context=context,
                 prompt_cache_key=prompt_cache_key,
             )
-            as_tool_kwargs: dict[str, Any] = {
-                "tool_name": tool_name,
-                "tool_description": agent_def.description,
-                "failure_error_function": structured_tool_error,
-            }
-            if agent_def.as_tool_parameters is not None:
-                as_tool_kwargs["parameters"] = agent_def.as_tool_parameters
+            as_tool_kwargs = sub_agent_tool_kwargs(entry)
 
             # The sub-agent's capabilities steer its model calls through its run
             # config, so they are assembled before the config that carries them.
+            # The budget's hard ceiling is already the tool's ``max_turns``.
             sub_caps: list[Capability] = []
-            budget = agent_def.as_tool_turn_budget
+            budget = entry.as_tool_turn_budget
             if budget:
                 budget.reset()
                 sub_caps.append(budget)
                 tool_agent.tools.append(request_extension_tool)
                 as_tool_kwargs["hooks"] = _CompositeHooks(sub_caps)
-                as_tool_kwargs["max_turns"] = budget.absolute_max
-            elif agent_def.as_tool_max_turns is not None:
-                as_tool_kwargs["max_turns"] = agent_def.as_tool_max_turns
 
-            sub_run_config = self._build_run_config(agent_def, sub_caps)
+            sub_run_config = self._build_run_config(entry, sub_caps)
             if sub_run_config is not None:
                 as_tool_kwargs["run_config"] = sub_run_config
 
@@ -938,35 +971,6 @@ class BaseAgentRunner:
             agent_tools.append(tool_agent.as_tool(**as_tool_kwargs))
 
         return agent_tools
-
-    def _build_hosted_tools(self, hosted_tools: list[Any]) -> list[Any]:
-        """Build hosted tools list (e.g., WebSearchTool, FileSearchTool).
-
-        Hosted tools are OpenAI SDK tools that run on LLM servers alongside
-        the AI models. Each entry can be a callable (factory) or a direct
-        tool instance.
-
-        Args:
-            hosted_tools: List of callables or tool instances
-
-        Returns:
-            List of hosted tool instances
-        """
-        tools: list[Any] = []
-
-        for tool_factory in hosted_tools:
-            try:
-                if callable(tool_factory):
-                    tool = tool_factory()
-                    tools.append(tool)
-                    logger.info(f"Added hosted tool: {type(tool).__name__}")
-                else:
-                    tools.append(tool_factory)
-                    logger.info(f"Added hosted tool: {type(tool_factory).__name__}")
-            except Exception as e:
-                logger.error(f"Failed to create hosted tool: {e}")
-
-        return tools
 
     def _build_run_config(
         self,
@@ -1042,23 +1046,17 @@ class BaseAgentRunner:
                 agent continues the same run, so it routes to the same shard.
 
         Returns:
-            List of configured handoff agent instances
+            One configured agent per handoff
+            :meth:`AgentRegistry.resolve_handoffs` resolves, in declared order
         """
-        handoffs: list[Any] = []
-
-        for handoff_name in handoff_names:
-            if self.agent_registry.get(handoff_name) is None:
-                logger.warning(f"Handoff agent '{handoff_name}' not found in registry")
-                continue
-
-            handoff_agent = await self.create_agent(
+        return [
+            await self.create_agent(
                 agent_name=handoff_name,
                 context=context,
                 prompt_cache_key=prompt_cache_key,
             )
-            handoffs.append(handoff_agent)
-
-        return handoffs
+            for handoff_name in self.agent_registry.resolve_handoffs(handoff_names)
+        ]
 
     def _resolve_output_type(self, output_dataclass: Any) -> type[Any]:
         """Resolve output type from agent definition.

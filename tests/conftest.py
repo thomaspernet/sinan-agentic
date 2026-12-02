@@ -31,7 +31,7 @@ from agents import (
 )
 from agents.run_config import CallModelData, ModelInputData
 from agents.testing import ScriptedModel
-from openai import APIStatusError, BadRequestError
+from openai import APIConnectionError, APIStatusError, BadRequestError
 from openai.types.completion_usage import (
     CompletionTokensDetails,
     CompletionUsage,
@@ -48,8 +48,9 @@ from sinan_agentic_core.registry.guardrail_registry import (
 from sinan_agentic_core.session.agent_session import AgentSession, ConversationHistory
 
 # The endpoint a provider error is raised against. Only its presence matters --
-# ``APIStatusError`` reads ``response.request`` back -- so every provider error
-# the suite builds names the same one.
+# ``APIStatusError`` reads ``response.request`` back and ``APIConnectionError``
+# reads ``request.headers`` -- so every provider error the suite builds names
+# the same one.
 PROVIDER_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 
 StatusErrorT = TypeVar("StatusErrorT", bound=APIStatusError)
@@ -73,6 +74,15 @@ def make_provider_status_error(
         response=httpx2.Response(status_code, request=request),
         body=body,
     )
+
+
+def make_connection_error() -> APIConnectionError:
+    """Build the transport failure the installed openai client raises.
+
+    openai 3.x reads ``request.headers`` while constructing the error, so it
+    must carry a real ``httpx2.Request`` rather than ``None``.
+    """
+    return APIConnectionError(request=httpx2.Request("POST", PROVIDER_ENDPOINT))
 
 
 def make_context_overflow_error(

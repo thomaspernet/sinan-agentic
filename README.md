@@ -22,12 +22,13 @@ A framework for building AI agents using the OpenAI Agents SDK. Fork this reposi
 - **Dynamic Context** - Pass runtime data to instructions and tools
 - **InstructionBuilder** - Base class for section-based instruction assembly (persona, context, steps, rules, output)
 - **Output Models** - `ToolOutput` and `ChatResponse` dataclasses
-- **Agent Catalog** - Load agent definitions (model, description, tools) from a YAML file
+- **Agent Catalog** - Load agent definitions (model, description, tools, hosted tools such as code interpreter) from a YAML file
 - **Tool Catalog** - Load tool metadata (description, category, recovery hints) from a YAML file
 - **Knowledge Store** - Inject domain knowledge from YAML files into agent system prompts
 - **Structured Agent-as-Tool** - Typed input schemas and structured error handling for sub-agent calls
 - **Model Retry Policies** - Declare `model_retry` on an agent and transient model-API failures retry inside the SDK instead of failing the run
 - **Model Call Timeout** - Declare `model_timeout` on an agent and no single model-call attempt hangs past the declared number of seconds
+- **Reasoning Effort, Verbosity and Reasoning Summary** - Declare `effort`, `verbosity` and `reasoning_summary` on an agent, or once for every agent in a `defaults:` block, and change effort or verbosity for a single run without restating the rest
 - **Tool Output Trimming** - Declare `tool_output_trim` on an agent and oversized tool outputs from older turns shrink before each model call, so the run overflows less often
 - **Capabilities** - Pluggable agent behaviors (turn budgets, error recovery, tool tracing, custom hooks) - write a `Capability` subclass and attach it to an `AgentDefinition`. See [`documentation/project/capabilities.md`](documentation/project/capabilities.md).
 - **MCP Server** - Expose registered tools as an MCP server (stdio or HTTP) with zero description duplication - all metadata comes from `tools.yaml`
@@ -105,20 +106,23 @@ async for event in chat_streamed("What's the weather?", "weather_assistant", ses
 
 A reasoning model can narrate its own thinking, and the token-streaming paths —
 `chat_streamed()` and `BaseAgentRunner.execute(streaming=True)` — forward that
-narration as it is written. Ask for it on the agent's `model_settings`; nothing
-else is needed, and an agent that does not ask for it behaves exactly as before.
+narration as it is written. Ask for it by declaring `reasoning_summary` on the
+agent (see [Reasoning Effort, Verbosity and Reasoning Summary](#reasoning-effort-verbosity-and-reasoning-summary));
+nothing else is needed, and an agent that does not ask for it behaves exactly as
+before.
+
+```yaml
+# agents.yaml
+agents:
+  analyst:
+    model: gpt-5
+    description: Explains what moved the numbers
+    effort: medium
+    reasoning_summary: auto
+```
 
 ```python
-from agents import Agent, ModelSettings
-from openai.types.shared import Reasoning
-
-agent = Agent(
-    name="analyst",
-    model="gpt-5",
-    model_settings=ModelSettings(reasoning=Reasoning(effort="medium", summary="auto")),
-)
-
-async for event in chat_streamed("Why did revenue drop?", agent=agent, session=session):
+async for event in chat_streamed("Why did revenue drop?", agent_name="analyst", session=session):
     if event["event"] == "reasoning_delta":
         print(event["data"]["delta"], end="", flush=True)   # a thought, as it is written
     elif event["event"] == "reasoning_part_done":
@@ -140,7 +144,7 @@ guarantee `answer` gives for the response text, so a consumer that dropped a
 fragment still ends up with exactly what was said.
 
 The model decides how much to narrate, and how much arrives varies with the
-model and its `effort` setting. A turn it had nothing to say about produces no
+model and its `effort`. A turn it had nothing to say about produces no
 reasoning events at all — normal, rather than a dropped event, so a consumer
 must render that case. What arrives is the model's own summary of its thinking,
 not its raw internal tokens.
@@ -290,7 +294,7 @@ For agents with fundamentally different instruction paths (e.g., surface vs deep
 
 ## Agent Catalog (YAML-driven agent config)
 
-Keep static agent config (model, description, tools) in a YAML file instead of scattered across Python files. Dynamic parts (instructions, output_dataclass, hosted_tools) stay in Python.
+Keep static agent config (model, description, tools, hosted tools) in a YAML file instead of scattered across Python files. Dynamic parts (instructions, output_dataclass) stay in Python.
 
 ### Basic usage
 
@@ -371,6 +375,8 @@ cfg = catalog.get("chatbot", config=my_config)
 #   cfg.tools -> ["think", "search"]
 ```
 
+An agent's `tools:` list is validated when the catalog loads: each entry is a tool name, a `group:` mapping or a `tool:` mapping with an optional `when:`, and nothing else. A malformed list fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry's position — `tools: search` (a string, not a list) reads `Agent 'chatbot' has an invalid 'tools'`, a misspelt `whn:` reads `Agent 'chatbot' has an invalid 'tools.2.whn'`, and `when:` on a `group:` entry is rejected rather than ignored.
+
 ### Agent-level conditions
 
 Control entire agent registration with a `when:` clause. Use `catalog.is_enabled()` to check.
@@ -392,9 +398,76 @@ if catalog.is_enabled("web_search_agent", config=my_config):
         model=cfg.model,
         description=cfg.description,
         tools=cfg.tools,
-        hosted_tools=[get_web_search_tool],  # SDK-specific - stays in Python
+        hosted_tools=[get_web_search_tool],  # web search is built in Python
     ))
 ```
+
+The `when:` clause is validated when the catalog loads: a value that is not a dot-path string fails `load_agent_catalog()` with a `ValueError` naming the agent (`when: 5` reads `Agent 'web_search_agent' has an invalid 'when'`) rather than raising from `is_enabled()` at runtime. The same load rejects any key on an agent entry the catalog does not read, so a misspelt `capabilites:` reads `Agent 'web_search_agent' has an invalid 'capabilites'` instead of leaving the agent without its capabilities.
+
+### Hosted tools (code interpreter)
+
+OpenAI's hosted tools run on OpenAI's servers, not in your process. List the ones an agent uses under `hosted_tools:` — by name, or as a mapping with `name` and the tool's `config`. Code interpreter is declarable today; with no `container_id` the API creates a container automatically, so the agent can compute over data and draw plots without you running a sandbox.
+
+```yaml
+agents:
+  analyst:
+    model: gpt-4o
+    description: Computes over data and plots it
+    hosted_tools:
+      - name: code_interpreter
+        config:
+          memory_limit: 4g              # 1g | 4g | 16g | 64g
+          file_ids: [file-abc123]       # uploaded files the code can read
+          network_policy:
+            type: allowlist             # or: disabled
+            allowed_domains: [pypi.org]
+  quick_calc:
+    model: gpt-4o-mini
+    description: Does arithmetic in a sandbox
+    hosted_tools:
+      - code_interpreter                # automatically created container, API defaults
+```
+
+```python
+cfg = catalog.get("analyst")
+register_agent(AgentDefinition(
+    name="analyst",
+    model=cfg.model,
+    description=cfg.description,
+    instructions="Analyse the data you are given.",
+    hosted_tools=cfg.build_hosted_tools(),  # [CodeInterpreterTool(...)]
+))
+```
+
+| Setting | Meaning |
+|---------|---------|
+| `container_id` | Run in an existing container instead of an automatically created one. Cannot be combined with the three settings below. |
+| `file_ids` | Uploaded files made available to the code. |
+| `memory_limit` | Container memory: `1g`, `4g`, `16g` or `64g`. |
+| `network_policy` | `type: disabled`, or `type: allowlist` with `allowed_domains`. |
+| `allowed_callers` | Contexts the model may call the tool from: `direct`, `programmatic`. |
+
+Settings are validated into `CodeInterpreterSettings` when the catalog loads. A malformed entry or an unknown hosted tool name fails `load_agent_catalog()` with a `ValueError` naming the agent and the entry's position (`Agent 'analyst' has an invalid 'hosted_tools.0.name' ...`); an unknown setting or an invalid value names the tool as well (`Agent 'analyst' hosted_tools.0 (code_interpreter) has an invalid 'memory_limit' ...`). Hosted tools built in Python and passed to `AgentDefinition(hosted_tools=...)` work as before, and the two can be combined in one list. Both agent-building paths add them to the agent the same way: `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`.
+
+#### Code interpreter steps in the stream
+
+`chat_streamed()` and `BaseAgentRunner`'s streamed execution report a code interpreter call under the tool name `code_interpreter` — in its `tool_call` event and in `answer`'s `tools_called` — however the tool was attached. An agent carrying the tool asks the API for the call's outputs (`code_interpreter_call.outputs`), so what the code printed and drew reaches the stream:
+
+```python
+async for event in chat_streamed("Plot revenue by month", agent_name="analyst", session=session):
+    if event["event"] == "tool_call" and event["data"]["tool"] == "code_interpreter":
+        show_code(event["data"]["code"])          # what the model ran
+    elif event["event"] == "code_interpreter_image":
+        place_image(event["data"]["url"], under=event["data"]["call_id"])
+```
+
+| Event | Payload | Meaning |
+|---|---|---|
+| `tool_call` | `{"tool": "code_interpreter", "message": "...", "call_id": "...", "container_id": "...", "code": "..."}` | the step, with the code it ran (`None` when the provider sent none) |
+| `tool_output` | `{"output": "..."}` | one text log the code printed, previewed like any tool output |
+| `code_interpreter_image` | `{"url": "...", "call_id": "...", "container_id": "..."}` | one image the code drew, and the call that drew it |
+
+The outputs follow their `tool_call` event in the order the call produced them. Fetching the image and placing it in the reply is the app's choice.
 
 ### API reference
 
@@ -537,7 +610,7 @@ catalog = load_tool_catalog("tools.yaml")
 catalog.enrich_registry(get_tool_registry())
 ```
 
-Those five fields plus the optional `mcp` block are the whole of a tool entry, and an unrecognized key there is rejected when the catalog resolves the tool — a misspelled `recovery_hints` fails at startup rather than leaving the tool without a hint.
+Those five fields plus the optional `mcp` block are the whole of a tool entry. Every entry is validated when the catalog loads: an unrecognized key or a value of the wrong type fails `load_tool_catalog()` with a `ValueError` naming the tool and the key — a misspelled `recovery_hints` reads `Tool 'search_database' has an invalid 'recovery_hints'` at startup rather than leaving the tool without a hint.
 
 ### How the merge works
 
@@ -638,7 +711,7 @@ mcp_servers:
       - update_record
 ```
 
-`description`, `tools`, `write_tools`, `resources`, and `prompts` are the whole of a server block — the server's own name comes from the mapping key — and an unrecognized key there is rejected when `get_mcp_server()` resolves it. A hyphenated `write-tools` therefore fails instead of exposing nothing. The `mcp:` block on a tool is gated the same way, so `exposed: true` fails rather than leaving the tool unexposed.
+`description`, `tools`, `write_tools`, `resources`, and `prompts` are the whole of a server block — the server's own name comes from the mapping key — and an unrecognized key or a wrong-shaped value there fails the catalog load with a `ValueError` naming the server and the key. A hyphenated `write-tools` therefore fails instead of exposing nothing. A server's `tools:` and `write_tools:` lists take the same entries as an agent's `tools:` and are validated at load on the same terms, so `tools: search` reads `MCP server 'my_server' has an invalid 'tools'` rather than exposing one tool per letter. The `mcp:` block on a tool is gated the same way, so `exposed: true` fails rather than leaving the tool unexposed.
 
 ### Building the server
 
@@ -868,7 +941,7 @@ Sub-agent failures automatically return structured JSON instead of generic error
 }
 ```
 
-This is handled by `structured_tool_error()`, which is automatically wired into all agent-as-tool calls via `BaseAgentRunner`. The hint is picked from the failure's *type* first — `classify_run_error()` maps the exception onto a `RunErrorKind` — and only falls back to the message for the `ValueError`s this framework's own tools raise:
+This is handled by `structured_tool_error()`, which is automatically wired into all agent-as-tool calls, whichever path builds the parent agent. The hint is picked from the failure's *type* first — `classify_run_error()` maps the exception onto a `RunErrorKind` — and only falls back to the message for the `ValueError`s this framework's own tools raise:
 
 | Failure | Retry hint |
 |---------|------------|
@@ -886,10 +959,13 @@ Keying off the class rather than the wording means an upstream release that rewo
 
 ### How it works
 
-`BaseAgentRunner._build_tools()` automatically:
-1. Passes `as_tool_parameters` to `agent.as_tool(parameters=...)` when defined
-2. Passes `structured_tool_error` as `failure_error_function` for all agent-as-tool calls
-3. If `as_tool_turn_budget` is set, wires up the sub-agent's own hooks and steering (see [Turn budget for sub-agents](#turn-budget-for-sub-agents-agent-as-tool))
+A registered agent named in another agent's `tools` is wrapped with `as_tool()` by both agent-building paths, `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`. Both:
+1. Pass `as_tool_parameters` to `agent.as_tool(parameters=...)` when defined
+2. Pass `structured_tool_error` as `failure_error_function` for all agent-as-tool calls
+3. Cap the call at `as_tool_max_turns`, or at `as_tool_turn_budget.absolute_max` when a budget is declared
+4. Run the sub-agent on its own run config, so its tool-input guardrails and `tool_output_trim` apply inside the call
+
+The runner also runs a declared `as_tool_turn_budget` — the sub-agent's own hooks and steering (see [Turn budget for sub-agents](#turn-budget-for-sub-agents-agent-as-tool)). The budget is a per-run capability, so an agent built by `create_agent_from_registry()` keeps only its hard ceiling.
 
 No manual wiring needed - just set `as_tool_parameters` on your `AgentDefinition`.
 
@@ -1060,7 +1136,7 @@ agents:
             mcp_arxiv_search: Query must be at least 2 characters.
 ```
 
-Those two are the whole of that config block, and an unrecognized key there is rejected when the capability is built. `tool_registry` is not one of them: it is a live object rather than something YAML can express, and it falls back to the process-wide registry.
+Those two are the whole of that config block. An unrecognized key or a value of the wrong type there fails when the capability is built, with a `ValueError` naming the capability and the key — a misspelled `max_identical_before_stops` reads `Capability 'error_recovery' config has an invalid 'max_identical_before_stops'`. The same holds for the `turn_budget` capability's config. `tool_registry` is not one of them: it is a live object rather than something YAML can express, and it falls back to the process-wide registry.
 
 ### Configuration reference
 
@@ -1185,7 +1261,7 @@ agents:
       max_retries: 3           # ...so three attempts are bounded at 30s each
 ```
 
-`model_timeout` is its own key, not part of the `model_retry:` block. Bounding how long one attempt may hang and deciding whether to pay for another one are separate choices, and either is useful without the other. The value is seconds and must be greater than zero; a non-positive or infinite one is rejected at load time.
+`model_timeout` is its own key, not part of the `model_retry:` block. Bounding how long one attempt may hang and deciding whether to pay for another one are separate choices, and either is useful without the other. The value is seconds and must be greater than zero; a non-positive or infinite one fails `load_agent_catalog()` with a `ValueError` naming the agent and the key (`Agent 'researcher' has an invalid 'model_timeout' ...`).
 
 ```python
 from sinan_agentic_core import AgentDefinition, register_agent
@@ -1206,6 +1282,76 @@ When the deadline passes the run fails with the SDK's `ModelTimeoutError`, which
 Timing out is not one of the failures `execute(fallback_on_overflow=True)` rescues: the rescue is another model call, bounded by the same number of seconds, so a provider slow enough to trip the bound trips it again. The rescue call is bounded — it goes straight to the OpenAI client, which gets the declared timeout as its own per-request limit.
 
 Both agent-building paths attach the bound the same way: `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`. Settings supplied by the caller still win field by field, so an explicit `timeout` on a `model_settings` override replaces the declared one.
+
+## Reasoning Effort, Verbosity and Reasoning Summary
+
+Three settings shape how a reasoning model answers, and an agent declares them in `agents.yaml`:
+
+| Key | Values | Sets |
+|-----|--------|------|
+| `effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | How hard the model reasons (`Reasoning.effort`). The accepted levels are the ones the installed `openai` client defines. |
+| `verbosity` | `low`, `medium`, `high` | How long the model's answer is (`ModelSettings.verbosity`). |
+| `reasoning_summary` | `auto`, `concise`, `detailed` | Whether the model narrates its thinking (`Reasoning.summary`). The [reasoning stream events](#streaming-the-models-reasoning) depend on it. |
+
+A top-level `defaults:` block covers every agent that declares none of its own. An agent's own key wins over the default; a key it leaves out (or sets to `null`) inherits it.
+
+```yaml
+# agents.yaml
+defaults:
+  effort: low
+  verbosity: low
+  reasoning_summary: auto
+
+agents:
+  extraction_agent_deep:
+    model: fast
+    description: Extracts entities thoroughly
+    effort: medium            # verbosity and reasoning_summary come from defaults
+```
+
+An invalid value — `effort: hihg`, or an unknown key in `defaults:` — fails `load_agent_catalog()` with a `ValueError` naming the agent (or the block) and the key, rather than failing a run later. `catalog.get()` returns the effective values, so registering the agent is a matter of passing them on:
+
+```python
+from sinan_agentic_core import AgentDefinition, register_agent
+
+cfg = catalog.get("extraction_agent_deep")
+register_agent(AgentDefinition(
+    name="extraction_agent_deep",
+    model=cfg.model,
+    description=cfg.description,
+    instructions=build_extraction_instructions,
+    effort=cfg.effort,                        # "medium"
+    verbosity=cfg.verbosity,                  # "low", from defaults
+    reasoning_summary=cfg.reasoning_summary,  # "auto", from defaults
+))
+```
+
+Like `model_retry` and `model_timeout`, the three ride on the agent's model settings, so they reach every execution path — `execute()` in all three modes, `run_agent()`, handoffs, `as_tool()` sub-agents, and an agent resolved by name in the chat functions — through both agent-building paths, `BaseAgentRunner.create_agent()` and `create_agent_from_registry()`. An agent that declares none of them, with no `defaults:` block, builds exactly the settings it did before: no `reasoning`, no `verbosity`.
+
+### Precedence
+
+Most specific wins, field by field:
+
+1. the file's `defaults:` block;
+2. the agent's own keys;
+3. settings the application supplies itself — `model_settings_fn` or `model_settings_override`;
+4. the per-run `effort` / `verbosity` arguments.
+
+Each layer replaces only the fields it sets, `reasoning` included: an application that supplies `ModelSettings(temperature=0.2)` keeps the declared effort and verbosity beside its temperature, and one that supplies `Reasoning(effort="high")` keeps the declared `reasoning_summary`.
+
+### Changing effort or verbosity for one run
+
+For a turn where the user picks how hard the model thinks or how long it answers, pass `effort` or `verbosity` to the run instead of rebuilding the agent's `ModelSettings`. Only the named field changes; the declared reasoning summary, retry policy and timeout stay in place.
+
+```python
+answer = await runner.execute("analyst", ctx, session, input_text=question, effort="high")
+
+result = await chat(question, agent_name="analyst", session=session, verbosity="high")
+```
+
+`BaseAgentRunner.execute()` (all three modes) and `create_agent()` accept both, as do `chat()`, `chat_with_hooks()` and `chat_streamed()` — for a pre-built agent too, which is cloned rather than mutated. The choice applies to the agent being run; sub-agents and handoffs keep their own declarations.
+
+The overflow-fallback rescue call goes straight to the OpenAI client instead of through the SDK, so it receives the effective effort and verbosity as the `reasoning_effort` and `verbosity` request parameters. Chat Completions has no reasoning-summary parameter, so the rescue call carries none.
 
 ## Tool Output Trimming
 
@@ -1535,9 +1681,11 @@ sinan_agentic_core/
 │   │   ├── __init__.py
 │   │   ├── base.py               # Capability base class + lifecycle hooks
 │   │   └── steering.py           # Delivers instruction fragments at the tail of the model input
+│   ├── code_interpreter.py       # code interpreter outputs: the include request and their stream events
 │   ├── errors.py                 # structured_tool_error for agent-as-tool failures
 │   ├── output_recovery.py        # invalid_final_output handler (salvages structured output)
 │   ├── run_config.py             # build_run_config() — run-level SDK settings for a built agent
+│   ├── tool_call_events.py       # tool_call stream events shared by both streaming paths
 │   ├── tool_error_recovery.py    # ToolErrorRecovery capability
 │   ├── tool_tracer.py            # ToolTracer capability (non-streaming tool-call tracing)
 │   ├── turn_budget.py            # TurnBudget capability
@@ -1554,7 +1702,11 @@ sinan_agentic_core/
 │   ├── agent_catalog.py        # YAML-driven agent catalog + MCP server definitions
 │   ├── agent_registry.py       # AgentDefinition + registry
 │   ├── agent_factory.py        # create_agent_from_registry()
+│   ├── agent_instructions.py   # callable instructions resolved against the AgentDefinition
 │   ├── capability_registry.py  # @register_capability + named capability factories
+│   ├── declared_config.py      # validate_declared(): shared validation of declared YAML config
+│   ├── hosted_tools.py         # hosted tools declarable in agents.yaml (code interpreter)
+│   ├── sub_agent_tools.py      # agents named in another agent's tools, wrapped with as_tool()
 │   ├── tool_catalog.py         # YAML-driven tool catalog + MCP exposure flags
 │   ├── tool_registry.py        # ToolDefinition + registry
 │   └── guardrail_registry.py

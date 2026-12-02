@@ -1,6 +1,7 @@
 """Tests for agent, tool, and guardrail registries."""
 
 import copy
+import logging
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -8,12 +9,14 @@ import pytest
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    ModelSettings,
     ToolGuardrailFunctionOutput,
     function_tool,
     input_guardrail,
     output_guardrail,
     tool_input_guardrail,
 )
+from openai.types.shared import Reasoning
 
 from sinan_agentic_core.core.capabilities import Capability
 from sinan_agentic_core.core.model_retry import ModelRetryConfig
@@ -189,6 +192,21 @@ class TestAgentRegistry:
         got = get_agent_registry().get("_global_helper_agent")
         assert got is not None
         assert got.name == "_global_helper_agent"
+
+
+class TestResolveHandoffs:
+    def test_registered_names_resolve_in_declared_order(self):
+        reg = AgentRegistry()
+        reg.register(AgentDefinition(name="a", description="d", instructions="i"))
+        reg.register(AgentDefinition(name="b", description="d", instructions="i"))
+        assert reg.resolve_handoffs(["b", "a"]) == ["b", "a"]
+
+    def test_unknown_names_are_logged_and_skipped(self, caplog):
+        reg = AgentRegistry()
+        reg.register(AgentDefinition(name="a", description="d", instructions="i"))
+        with caplog.at_level(logging.WARNING):
+            assert reg.resolve_handoffs(["missing", "a"]) == ["a"]
+        assert "Handoff agent 'missing' not found in registry" in caplog.text
 
 
 class TestAgentRegistryOwnsItsMap:
@@ -997,6 +1015,209 @@ class TestAgentFactory:
         agent = create_agent_from_registry("_override_agent", model_override="gpt-4o")
         assert agent.model == "gpt-4o"
 
+    async def test_instruction_builder_reads_the_definitions_knowledge(self):
+        from agents import RunContextWrapper
+
+        from sinan_agentic_core.instructions import InstructionBuilder
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        class KnowledgeBuilder(InstructionBuilder):
+            def persona(self):
+                return "You are a catalog agent."
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_knowledge_agent",
+                description="test",
+                instructions=KnowledgeBuilder.callable(),
+                knowledge_text="Orders ship within two days.",
+            )
+        )
+
+        agent = create_agent_from_registry("_knowledge_agent")
+        prompt = await agent.get_system_prompt(RunContextWrapper(None))
+
+        assert prompt == "You are a catalog agent.\n\nOrders ship within two days."
+
+    async def test_async_callable_instructions_resolve_against_the_definition(self):
+        from agents import RunContextWrapper
+
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        async def build(ctx, agent_def):
+            return f"Knowledge: {agent_def.knowledge_text}"
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_async_instructions_agent",
+                description="test",
+                instructions=build,
+                knowledge_text="declared in agents.yaml",
+            )
+        )
+
+        agent = create_agent_from_registry("_async_instructions_agent")
+
+        assert await agent.get_system_prompt(RunContextWrapper(None)) == (
+            "Knowledge: declared in agents.yaml"
+        )
+
+    def test_hosted_tools_reach_the_agent(self):
+        from agents import CodeInterpreterTool
+
+        from sinan_agentic_core.registry.agent_catalog import AgentCatalog
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        entry = AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "_hosted_agent": {
+                    "model": "gpt-4o",
+                    "description": "Analyses data",
+                    "hosted_tools": ["code_interpreter"],
+                }
+            },
+        ).get("_hosted_agent")
+        python_tool = Mock()
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_hosted_agent",
+                description=entry.description,
+                instructions="test",
+                hosted_tools=[*entry.build_hosted_tools(), lambda: python_tool],
+            )
+        )
+
+        agent = create_agent_from_registry("_hosted_agent")
+
+        (code_interpreter,) = [t for t in agent.tools if isinstance(t, CodeInterpreterTool)]
+        assert code_interpreter.tool_config["container"] == {"type": "auto"}
+        assert python_tool in agent.tools
+
+    def test_declared_handoffs_reach_the_agent(self):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_handoff_target",
+                description="target",
+                instructions="You take over",
+                model="gpt-4o",
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_handoff_source",
+                description="source",
+                instructions="You hand off",
+                handoffs=["_handoff_target", "__missing_handoff__"],
+            )
+        )
+
+        agent = create_agent_from_registry("_handoff_source", model_override="gpt-4.1")
+
+        (handoff,) = agent.handoffs
+        assert handoff.name == "_handoff_target"
+        assert handoff.instructions == "You take over"
+        assert handoff.model == "gpt-4o"
+
+    def test_agent_without_handoffs_hands_off_to_nobody(self):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        get_agent_registry().register(
+            AgentDefinition(name="_no_handoff_agent", description="d", instructions="i")
+        )
+
+        assert create_agent_from_registry("_no_handoff_agent").handoffs == []
+
+    def test_agents_named_in_tools_are_wrapped_as_sub_agent_tools(self, echo_tool):
+        from dataclasses import dataclass
+
+        from sinan_agentic_core.core.errors import structured_tool_error
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+        from sinan_agentic_core.registry.tool_registry import get_tool_registry
+
+        @dataclass
+        class WriterRequest:
+            operation: str
+
+        get_tool_registry().register(
+            ToolDefinition(
+                name="_sub_echo",
+                function=echo_tool,
+                description="echo",
+                category="cat",
+                parameters_description="p",
+                returns_description="r",
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_writer",
+                description="Writes records",
+                instructions="You write.",
+                model="gpt-4o",
+                as_tool_parameters=WriterRequest,
+                as_tool_max_turns=8,
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_parent",
+                description="parent",
+                instructions="You delegate.",
+                tools=["_sub_writer", "_sub_echo", "__missing_sub_tool__"],
+            )
+        )
+
+        with patch.object(Agent, "as_tool", autospec=True, side_effect=Agent.as_tool) as as_tool:
+            agent = create_agent_from_registry("_sub_parent", model_override="gpt-4.1")
+
+        assert [tool.name for tool in agent.tools] == ["_sub_writer", "echo"]
+        assert "operation" in agent.tools[0].params_json_schema["properties"]
+        (call,) = as_tool.call_args_list
+        sub_agent = call.args[0]
+        assert sub_agent.name == "_sub_writer"
+        assert sub_agent.model == "gpt-4o"
+        assert call.kwargs["tool_description"] == "Writes records"
+        assert call.kwargs["max_turns"] == 8
+        assert call.kwargs["failure_error_function"] is structured_tool_error
+        assert "run_config" not in call.kwargs
+
+    def test_a_sub_agent_tool_runs_on_the_sub_agents_own_run_config(self):
+        from sinan_agentic_core.core.tool_output_trim import ToolOutputTrimConfig
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_trimming",
+                description="Reads a lot",
+                instructions="You read.",
+                tool_output_trim=ToolOutputTrimConfig(max_output_chars=4000),
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_trim_parent",
+                description="parent",
+                instructions="You delegate.",
+                tools=["_sub_trimming"],
+            )
+        )
+
+        with patch.object(Agent, "as_tool", autospec=True, side_effect=Agent.as_tool) as as_tool:
+            create_agent_from_registry("_sub_trim_parent")
+
+        (call,) = as_tool.call_args_list
+        assert call.kwargs["run_config"].call_model_input_filter is not None
+
 
 # -- AgentFactory guardrail wiring ---------------------------------------------
 
@@ -1276,3 +1497,47 @@ class TestAgentFactoryRunLevelSettings:
 
         assert agent.output_type is None
         assert build_error_handlers(agent) is None
+
+
+# -- AgentFactory effort / verbosity / reasoning summary wiring ---------------
+
+
+@pytest.fixture
+def factory_declared():
+    """Global registry carrying one agent declaring how it thinks and one declaring nothing."""
+    from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+    get_agent_registry().register(
+        AgentDefinition(
+            name="_fd_declared_agent",
+            description="declares how it thinks",
+            instructions="You think as declared",
+            effort="medium",
+            verbosity="low",
+            reasoning_summary="auto",
+        )
+    )
+    get_agent_registry().register(
+        AgentDefinition(
+            name="_fd_plain_agent",
+            description="plain",
+            instructions="You are plain",
+        )
+    )
+
+
+class TestAgentFactoryDeclaredReasoningAndVerbosity:
+    def test_each_declared_value_rides_on_the_agent_model_settings(self, factory_declared):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+
+        agent = create_agent_from_registry("_fd_declared_agent")
+
+        assert agent.model_settings.reasoning == Reasoning(effort="medium", summary="auto")
+        assert agent.model_settings.verbosity == "low"
+
+    def test_an_agent_declaring_nothing_keeps_the_sdk_default_settings(self, factory_declared):
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+
+        agent = create_agent_from_registry("_fd_plain_agent")
+
+        assert agent.model_settings == ModelSettings()

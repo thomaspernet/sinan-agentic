@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from agents import (
     Agent,
+    CodeInterpreterTool,
     GuardrailFunctionOutput,
     MaxTurnsExceeded,
     ModelBehaviorError,
@@ -26,6 +27,7 @@ from openai.types.responses import (
     ResponseReasoningSummaryPartDoneEvent,
     ResponseReasoningSummaryTextDeltaEvent,
 )
+from openai.types.shared import Reasoning
 
 from sinan_agentic_core.core.base_runner import (
     FALLBACK_PROMPT_TOOL_OUTPUT_CHARS,
@@ -37,6 +39,7 @@ from sinan_agentic_core.core.output_recovery import recover_invalid_final_output
 from sinan_agentic_core.core.stream_preview import tool_output_preview
 from sinan_agentic_core.core.tool_output_trim import ToolOutputTrimConfig
 from sinan_agentic_core.models.context import AgentContext
+from sinan_agentic_core.registry.agent_catalog import AgentCatalog
 from sinan_agentic_core.registry.agent_registry import AgentDefinition, AgentRegistry
 from sinan_agentic_core.registry.guardrail_registry import (
     GuardrailCategory,
@@ -299,39 +302,34 @@ class TestCreateAgent:
         assert agent.name == "hosted_agent"
         assert mock_tool in agent.tools
 
+    async def test_hosted_tools_declared_in_yaml_reach_the_agent(self, runner):
+        entry = AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "analyst": {
+                    "model": "gpt-4o",
+                    "description": "Analyses data",
+                    "hosted_tools": [
+                        {"name": "code_interpreter", "config": {"memory_limit": "4g"}}
+                    ],
+                }
+            },
+        ).get("analyst")
+        python_tool = Mock()
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="analyst",
+                description=entry.description,
+                instructions="test",
+                hosted_tools=[*entry.build_hosted_tools(), lambda: python_tool],
+            )
+        )
 
-# ------------------------------------------------------------------ #
-# _build_hosted_tools
-# ------------------------------------------------------------------ #
+        agent = await runner.create_agent("analyst", AgentContext(database_connector=Mock()))
 
-
-class TestBuildHostedTools:
-    def test_callable_factory(self, runner):
-        mock_tool = Mock()
-        tools = runner._build_hosted_tools([lambda: mock_tool])
-        assert len(tools) == 1
-        assert tools[0] is mock_tool
-
-    def test_direct_instance(self, runner):
-        # A non-callable instance should be passed through directly
-        # Actually, str IS callable. Use an object that isn't callable.
-        class NonCallable:
-            pass
-
-        obj = NonCallable()
-        tools = runner._build_hosted_tools([obj])
-        assert len(tools) == 1
-        assert tools[0] is obj
-
-    def test_factory_error_handled(self, runner):
-        def bad_factory():
-            raise RuntimeError("broken")
-
-        tools = runner._build_hosted_tools([bad_factory])
-        assert len(tools) == 0
-
-    def test_empty_list(self, runner):
-        assert runner._build_hosted_tools([]) == []
+        (code_interpreter,) = [t for t in agent.tools if isinstance(t, CodeInterpreterTool)]
+        assert code_interpreter.tool_config["container"] == {"type": "auto", "memory_limit": "4g"}
+        assert python_tool in agent.tools
 
 
 # ------------------------------------------------------------------ #
@@ -1807,64 +1805,6 @@ class TestPrivateHelpers:
         with pytest.raises(ValueError, match="not found"):
             runner._get_agent_definition("nonexistent")
 
-    async def test_build_instructions_string(self, runner):
-        agent_def = Mock()
-        agent_def.instructions = "static instructions"
-        ctx_wrapper = Mock()
-        assert await runner._build_instructions(agent_def, ctx_wrapper) == "static instructions"
-
-    async def test_build_instructions_callable(self, runner):
-        agent_def = Mock()
-        agent_def.instructions = lambda ctx, agent: "dynamic"
-        ctx_wrapper = Mock()
-        assert await runner._build_instructions(agent_def, ctx_wrapper) == "dynamic"
-
-    async def test_build_instructions_async_callable(self, runner):
-        async def build(ctx, agent):
-            return "awaited"
-
-        agent_def = Mock()
-        agent_def.instructions = build
-        ctx_wrapper = Mock()
-        assert await runner._build_instructions(agent_def, ctx_wrapper) == "awaited"
-
-    async def test_build_instructions_async_callable_object(self, runner):
-        # A builder object with an async __call__ is the shape that used to
-        # stringify a coroutine into the system prompt.
-        class AsyncBuilder:
-            async def __call__(self, ctx, agent):
-                return "from async object"
-
-        agent_def = Mock()
-        agent_def.instructions = AsyncBuilder()
-        ctx_wrapper = Mock()
-        result = await runner._build_instructions(agent_def, ctx_wrapper)
-        assert result == "from async object"
-        assert "coroutine" not in result
-
-    async def test_build_instructions_sync_callable_object(self, runner):
-        class SyncBuilder:
-            def __call__(self, ctx, agent):
-                return "from sync object"
-
-        agent_def = Mock()
-        agent_def.instructions = SyncBuilder()
-        ctx_wrapper = Mock()
-        assert await runner._build_instructions(agent_def, ctx_wrapper) == "from sync object"
-
-    async def test_build_instructions_calls_the_callable_once(self, runner):
-        calls = []
-
-        async def build(ctx, agent):
-            calls.append(ctx)
-            return "once"
-
-        agent_def = Mock()
-        agent_def.instructions = build
-        ctx_wrapper = Mock()
-        await runner._build_instructions(agent_def, ctx_wrapper)
-        assert calls == [ctx_wrapper]
-
     def test_resolve_output_type_none(self, runner):
         assert runner._resolve_output_type(None) is str
 
@@ -2947,3 +2887,229 @@ class TestToolOutputTrimWiring:
 
         run_config = mock_as_tool.call_args.kwargs["run_config"]
         assert run_config.call_model_input_filter.max_output_chars == 4000
+
+
+# ------------------------------------------------------------------ #
+# Declared effort / verbosity / reasoning summary, and per-run choices
+# ------------------------------------------------------------------ #
+
+
+@pytest.fixture
+def declared_runner(_registries):
+    """Runner with one agent declaring everything, one declaring nothing, and a parent."""
+    agent_reg, tool_reg, guardrail_reg = _registries
+    agent_reg.register(
+        AgentDefinition(
+            name="declared_agent",
+            description="declares how it thinks",
+            instructions="answer",
+            effort="low",
+            verbosity="low",
+            reasoning_summary="auto",
+            model_retry=ModelRetryConfig(max_retries=4),
+            model_timeout=30.0,
+        )
+    )
+    agent_reg.register(
+        AgentDefinition(
+            name="parent_agent",
+            description="delegates",
+            instructions="delegate",
+            tools=["declared_agent"],
+            effort="medium",
+        )
+    )
+    agent_reg.register(
+        AgentDefinition(name="plain_agent", description="plain", instructions="answer")
+    )
+
+    with (
+        patch("sinan_agentic_core.core.base_runner.get_agent_registry", return_value=agent_reg),
+        patch("sinan_agentic_core.core.base_runner.get_tool_registry", return_value=tool_reg),
+        patch(
+            "sinan_agentic_core.core.base_runner.get_guardrail_registry", return_value=guardrail_reg
+        ),
+    ):
+        return BaseAgentRunner()
+
+
+class TestDeclaredReasoningAndVerbosity:
+    async def test_create_agent_carries_each_declared_value(self, declared_runner, context):
+        agent = await declared_runner.create_agent("declared_agent", context)
+
+        assert agent.model_settings.reasoning == Reasoning(effort="low", summary="auto")
+        assert agent.model_settings.verbosity == "low"
+
+    async def test_an_agent_declaring_nothing_builds_the_settings_it_built_before(
+        self, declared_runner, context
+    ):
+        agent = await declared_runner.create_agent("plain_agent", context)
+
+        assert agent.model_settings == ModelSettings()
+
+    async def test_declared_values_survive_beside_a_settings_fn_temperature(
+        self, declared_runner, context
+    ):
+        declared_runner.agent_registry.register(
+            AgentDefinition(
+                name="computed_agent",
+                description="computed",
+                instructions="answer",
+                effort="medium",
+                verbosity="low",
+                model_settings_fn=lambda ctx: ModelSettings(temperature=0.2),
+            )
+        )
+
+        agent = await declared_runner.create_agent("computed_agent", context)
+
+        assert agent.model_settings.temperature == 0.2
+        assert agent.model_settings.reasoning.effort == "medium"
+        assert agent.model_settings.verbosity == "low"
+
+    async def test_declared_values_survive_beside_an_override_temperature(
+        self, declared_runner, context
+    ):
+        agent = await declared_runner.create_agent(
+            "declared_agent", context, model_settings_override=ModelSettings(temperature=0.9)
+        )
+
+        assert agent.model_settings.temperature == 0.9
+        assert agent.model_settings.reasoning.effort == "low"
+        assert agent.model_settings.verbosity == "low"
+
+    async def test_an_override_effort_wins_and_keeps_the_declared_summary(
+        self, declared_runner, context
+    ):
+        agent = await declared_runner.create_agent(
+            "declared_agent",
+            context,
+            model_settings_override=ModelSettings(reasoning=Reasoning(effort="high")),
+        )
+
+        assert agent.model_settings.reasoning == Reasoning(effort="high", summary="auto")
+
+    async def test_a_sub_agent_keeps_its_own_declaration(self, declared_runner, context):
+        with patch.object(Agent, "as_tool", autospec=True, return_value=Mock()) as mock_as_tool:
+            await declared_runner._build_tools(["declared_agent"], context)
+
+        sub_agent = mock_as_tool.call_args.args[0]
+        assert sub_agent.model_settings.reasoning == Reasoning(effort="low", summary="auto")
+
+
+class TestPerRunEffortAndVerbosity:
+    @staticmethod
+    def _result():
+        result = Mock()
+        result.final_output = "answer"
+        result.new_items = []
+        result.raw_responses = []
+
+        async def stream_events():
+            return
+            yield
+
+        result.stream_events = stream_events
+        return result
+
+    @classmethod
+    async def _agent_the_sdk_ran(cls, runner, agent_name, **execute_kwargs):
+        """Run one turn through ``execute()``; return the agent handed to the SDK."""
+        with patch("sinan_agentic_core.core.base_runner.Runner") as mock_runner_cls:
+            mock_runner_cls.run = AsyncMock(return_value=cls._result())
+            mock_runner_cls.run_streamed = Mock(return_value=cls._result())
+            await runner.execute(
+                agent_name,
+                AgentContext(database_connector=Mock()),
+                AgentSession(session_id="test"),
+                **execute_kwargs,
+            )
+            call = mock_runner_cls.run_streamed.call_args or mock_runner_cls.run.call_args
+        return call.kwargs["starting_agent"]
+
+    MODES = [
+        pytest.param({}, id="basic"),
+        pytest.param({"streaming": True, "on_event": lambda e: None}, id="streamed"),
+        pytest.param({"fallback_on_overflow": True}, id="fallback"),
+    ]
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_run_effort_replaces_only_the_declared_effort(self, declared_runner, mode):
+        agent = await self._agent_the_sdk_ran(
+            declared_runner, "declared_agent", effort="high", **mode
+        )
+
+        settings = agent.model_settings
+        assert settings.reasoning == Reasoning(effort="high", summary="auto")
+        assert settings.verbosity == "low"
+        assert settings.retry.max_retries == 4
+        assert settings.timeout == 30.0
+
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_run_verbosity_replaces_only_the_declared_verbosity(
+        self, declared_runner, mode
+    ):
+        agent = await self._agent_the_sdk_ran(
+            declared_runner, "declared_agent", verbosity="high", **mode
+        )
+
+        assert agent.model_settings.verbosity == "high"
+        assert agent.model_settings.reasoning == Reasoning(effort="low", summary="auto")
+
+    async def test_a_run_effort_wins_over_a_settings_override(self, declared_runner):
+        agent = await self._agent_the_sdk_ran(
+            declared_runner,
+            "declared_agent",
+            model_settings_override=ModelSettings(reasoning=Reasoning(effort="minimal")),
+            effort="high",
+        )
+
+        assert agent.model_settings.reasoning.effort == "high"
+
+    async def test_a_run_choice_does_not_reach_a_sub_agent(self, declared_runner, context):
+        """The run picks the effort of the agent it runs; a sub-agent keeps its own."""
+        with patch.object(Agent, "as_tool", autospec=True, return_value=Mock()) as mock_as_tool:
+            parent = await declared_runner.create_agent("parent_agent", context, effort="high")
+
+        assert parent.model_settings.reasoning.effort == "high"
+        sub_agent = mock_as_tool.call_args.args[0]
+        assert sub_agent.model_settings.reasoning.effort == "low"
+
+    async def _rescue_kwargs(self, runner, agent_name, **execute_kwargs):
+        completion = Mock()
+        completion.choices = [Mock()]
+        completion.choices[0].message.content = "rescued"
+        completion.usage = None
+
+        client = AsyncMock()
+        client.chat.completions.create = AsyncMock(return_value=completion)
+        client.with_options = Mock(return_value=client)
+
+        with (
+            patch("sinan_agentic_core.core.base_runner.Runner") as mock_runner_cls,
+            patch("sinan_agentic_core.core.base_runner.resolve_openai_client", return_value=client),
+        ):
+            mock_runner_cls.run = AsyncMock(side_effect=MaxTurnsExceeded("Max turns (10) exceeded"))
+            await runner.execute(
+                agent_name,
+                AgentContext(database_connector=Mock()),
+                AgentSession(session_id="test"),
+                fallback_on_overflow=True,
+                **execute_kwargs,
+            )
+        return client.chat.completions.create.call_args.kwargs
+
+    async def test_the_rescue_call_carries_the_run_effort_and_declared_verbosity(
+        self, declared_runner
+    ):
+        """That branch bypasses the SDK, so it names the provider parameters itself."""
+        kwargs = await self._rescue_kwargs(declared_runner, "declared_agent", effort="high")
+
+        assert kwargs["reasoning_effort"] == "high"
+        assert kwargs["verbosity"] == "low"
+
+    async def test_a_rescue_call_with_nothing_declared_omits_both(self, declared_runner):
+        kwargs = await self._rescue_kwargs(declared_runner, "plain_agent")
+
+        assert "reasoning_effort" not in kwargs
+        assert "verbosity" not in kwargs

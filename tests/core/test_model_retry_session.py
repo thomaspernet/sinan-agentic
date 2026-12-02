@@ -26,12 +26,12 @@ from typing import Any
 
 from agents import Agent, ModelResponse, Runner, Usage
 from agents.models.interface import Model
-from openai import APIConnectionError
 
 from sinan_agentic_core.core.base_runner import _CollectingSessionWrapper
 from sinan_agentic_core.core.model_retry import ModelRetryConfig, RetryBackoffConfig
 from sinan_agentic_core.core.model_settings import apply_declared_model_settings
 from sinan_agentic_core.session.agent_session import AgentSession
+from tests.conftest import make_connection_error
 from tests.core.conftest import assistant_message
 
 # A turn committed to the session before the run under test. This is what an
@@ -61,7 +61,7 @@ class FailsOnceModel(Model):
         """Fail the first attempt, answer every later one."""
         self.attempts += 1
         if self.attempts == 1:
-            raise APIConnectionError(request=None)
+            raise make_connection_error()
         return ModelResponse(
             output=[assistant_message(RECOVERED_OUTPUT, message_id="msg_recovered")],
             usage=Usage(),

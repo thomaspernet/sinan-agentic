@@ -1,5 +1,6 @@
 """Agent Registry - Centralized definition of all agents."""
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -8,7 +9,10 @@ from agents import Agent
 
 from ..core.capabilities import Capability
 from ..core.model_retry import ModelRetryConfig
+from ..core.model_settings import ReasoningEffort, ReasoningSummary, Verbosity
 from ..core.tool_output_trim import ToolOutputTrimConfig
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -47,6 +51,12 @@ class AgentDefinition:
     # unless declared — the SDK leaves a call unbounded, and a bound short
     # enough to cut a slow-but-healthy response is worse than none.
     model_timeout: float | None = None
+    # How hard the model reasons, how long it answers, and whether it narrates
+    # its thinking. Each is unset unless declared — the SDK default applies —
+    # and settings the application supplies still win field by field.
+    effort: ReasoningEffort | None = None
+    verbosity: Verbosity | None = None
+    reasoning_summary: ReasoningSummary | None = None
     # Shrink oversized tool outputs from older turns before each model call, so
     # the run overflows less often. Off unless declared — trimming removes
     # content the model would otherwise have seen.
@@ -126,6 +136,31 @@ class AgentRegistry:
     def list_all(self) -> list[str]:
         """List all registered agent names."""
         return list(self._agents.keys())
+
+    def resolve_handoffs(self, handoff_names: list[str]) -> list[str]:
+        """The declared handoffs an agent can actually hand off to.
+
+        The one resolution of ``AgentDefinition.handoffs`` both agent builders
+        share — :meth:`BaseAgentRunner.create_agent` and
+        :func:`create_agent_from_registry` — so a declared handoff reaches the
+        agent whichever path builds it. Each builder then builds the named
+        agents its own way.
+
+        Args:
+            handoff_names: Handoff names from an agent definition.
+
+        Returns:
+            The names registered here, in declared order. Unknown names are
+            logged and skipped so one bad reference does not break agent
+            creation.
+        """
+        resolved: list[str] = []
+        for name in handoff_names:
+            if name not in self._agents:
+                logger.warning("Handoff agent '%s' not found in registry", name)
+                continue
+            resolved.append(name)
+        return resolved
 
 
 # Global agent registry
