@@ -2155,7 +2155,7 @@ class TestResolvedOptionalBlocksAreOwned:
 class TestDeclaredModelSettings:
     ENTRY = {"model": "fast", "description": "Extracts entities"}
 
-    def _catalog(self, entry: dict, defaults: dict | None = None) -> AgentCatalog:
+    def _catalog(self, entry: dict, defaults: Any = None) -> AgentCatalog:
         return AgentCatalog(
             tool_groups={}, raw_agents={"extractor": entry}, model_defaults=defaults
         )
@@ -2217,6 +2217,45 @@ class TestDeclaredModelSettings:
     def test_an_unknown_key_in_the_defaults_block_fails_the_load(self) -> None:
         with pytest.raises(ValueError, match=r"'defaults' block.*'effrot'"):
             self._catalog(dict(self.ENTRY), defaults={"effrot": "low"})
+
+    @pytest.mark.parametrize("defaults", [False, 0, "", ["effort"]])
+    def test_a_defaults_block_that_is_not_a_mapping_fails(self, defaults: Any) -> None:
+        """A falsy scalar fails as a list does, rather than reading as no defaults."""
+        with pytest.raises(
+            ValueError,
+            match=r"The 'defaults' block is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            self._catalog(dict(self.ENTRY), defaults=defaults)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    @pytest.mark.parametrize("defaults", ["false", "0", '""'])
+    def test_a_falsy_defaults_block_in_yaml_fails_load_agent_catalog(
+        self, tmp_path, defaults: str
+    ) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(f"defaults: {defaults}\nagents: {{}}\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"The 'defaults' block is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            load_agent_catalog(path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_null_defaults_block_declares_no_default(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                defaults:
+                agents:
+                  extractor:
+                    model: fast
+                    description: Extracts
+            """))
+        entry = load_agent_catalog(path).get("extractor")
+
+        assert (entry.effort, entry.verbosity, entry.reasoning_summary) == (None, None, None)
 
     def test_loads_the_defaults_block_from_yaml(self, tmp_path) -> None:
         path = tmp_path / "agents.yaml"

@@ -784,7 +784,8 @@ class AgentCatalog:
                 None declares no server.
             model_defaults: The raw top-level ``defaults:`` block — the
                 ``effort``, ``verbosity`` and ``reasoning_summary`` every agent
-                that declares none of its own inherits.
+                that declares none of its own inherits. None declares no
+                default.
 
         Raises:
             ValueError: When the ``tool_groups`` block is not a mapping of
@@ -793,10 +794,10 @@ class AgentCatalog:
                 ``model`` or ``description``, or declares a ``guardrails``, ``max_turns``,
                 ``error_recovery``, ``invalid_output_recovery``,
                 ``model_timeout`` or ``tool_rules`` value ``AgentYamlEntry``
-                does not accept, when the ``defaults:`` block or an agent
-                declares an ``effort``, ``verbosity`` or ``reasoning_summary``
-                the model does not accept, an agent's ``knowledge`` is not a
-                list of scope names, an agent's ``tools`` is not a list of tool
+                does not accept, when the ``defaults:`` block is not a mapping,
+                when it or an agent declares an ``effort``, ``verbosity`` or
+                ``reasoning_summary`` the model does not accept, an agent's
+                ``knowledge`` is not a list of scope names, an agent's ``tools`` is not a list of tool
                 names, ``{group: name}`` or ``{tool: name, when: dot.path}``
                 mappings, an agent's ``capabilities`` is not a list
                 of capability names or ``name``/``config`` mappings, an
@@ -821,7 +822,9 @@ class AgentCatalog:
         self._raw_mcp_servers: dict[str, dict[str, Any]] = _parse_mcp_servers(raw_mcp_servers)
 
         defaults = validate_declared(
-            DeclaredModelSettings, "The 'defaults' block", model_defaults or {}
+            DeclaredModelSettings,
+            "The 'defaults' block",
+            {} if model_defaults is None else model_defaults,
         )
         # Resolved once, here, so an invalid value fails the load that declared it
         # rather than the first get() — or the first run — that reads it.
@@ -1117,9 +1120,9 @@ def load_agent_catalog(
             mapping of agent names to entry mappings, when an agent is missing its
             ``model`` or ``description`` or declares an invalid ``guardrails``, ``max_turns``,
             ``error_recovery``, ``invalid_output_recovery``, ``model_timeout``
-            or ``tool_rules``, when the ``defaults:`` block or an agent declares
-            an invalid ``effort``, ``verbosity`` or ``reasoning_summary``, an agent's
-            ``tools`` list is malformed, an agent's ``hosted_tools`` is malformed,
+            or ``tool_rules``, when the ``defaults:`` block is not a mapping,
+            when it or an agent declares an invalid ``effort``, ``verbosity``
+            or ``reasoning_summary``, an agent's ``tools`` list is malformed, an agent's ``hosted_tools`` is malformed,
             names an unknown hosted tool or carries invalid settings, or
             an agent's ``turn_budget``, ``model_retry`` or ``tool_output_trim``
             block is invalid, an agent's ``when`` is not a dot-path string, an
