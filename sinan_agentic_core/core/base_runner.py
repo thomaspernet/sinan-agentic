@@ -1080,23 +1080,17 @@ class BaseAgentRunner:
                 agent continues the same run, so it routes to the same shard.
 
         Returns:
-            List of configured handoff agent instances
+            One configured agent per handoff
+            :meth:`AgentRegistry.resolve_handoffs` resolves, in declared order
         """
-        handoffs: list[Any] = []
-
-        for handoff_name in handoff_names:
-            if self.agent_registry.get(handoff_name) is None:
-                logger.warning(f"Handoff agent '{handoff_name}' not found in registry")
-                continue
-
-            handoff_agent = await self.create_agent(
+        return [
+            await self.create_agent(
                 agent_name=handoff_name,
                 context=context,
                 prompt_cache_key=prompt_cache_key,
             )
-            handoffs.append(handoff_agent)
-
-        return handoffs
+            for handoff_name in self.agent_registry.resolve_handoffs(handoff_names)
+        ]
 
     def _resolve_output_type(self, output_dataclass: Any) -> type[Any]:
         """Resolve output type from agent definition.

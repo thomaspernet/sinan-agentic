@@ -40,8 +40,10 @@ def create_agent_from_registry(
 
     Looks up the AgentDefinition by name, resolves its tool references through
     the ToolRegistry, its hosted tools (declared in ``agents.yaml`` or built in
-    Python) through :func:`resolve_hosted_tools`, and its guardrail references
-    through the GuardrailRegistry, and returns a fully configured Agent. Each guardrail lands in the SDK slot
+    Python) through :func:`resolve_hosted_tools`, its handoffs through
+    :meth:`AgentRegistry.resolve_handoffs` — each handed-off agent built here
+    too, on its own declared model — and its guardrail references through the
+    GuardrailRegistry, and returns a fully configured Agent. Each guardrail lands in the SDK slot
     its category maps to: ``input`` and ``output`` on the agent, ``tool_input``
     on the agent's local function tools. A declared ``model_retry`` policy, a
     declared ``model_timeout`` and a declared ``effort``, ``verbosity`` and
@@ -129,6 +131,10 @@ def create_agent_from_registry(
         "tools": tools,
         "input_guardrails": guardrails.input_guardrails,
         "output_guardrails": guardrails.output_guardrails,
+        "handoffs": [
+            create_agent_from_registry(handoff_name)
+            for handoff_name in agent_registry.resolve_handoffs(agent_def.handoffs)
+        ],
     }
 
     model_settings = apply_declared_model_settings(
