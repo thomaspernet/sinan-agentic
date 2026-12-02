@@ -700,6 +700,69 @@ class TestAgentCatalogKnowledge:
         assert entry.knowledge_text == ""
 
 
+class TestDeclaredKnowledgeIsValidatedAtLoad:
+    """The knowledge list depends on no config, so the load validates it, naming the agent."""
+
+    @staticmethod
+    def _catalog(knowledge: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "researcher": {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "knowledge": knowledge,
+                },
+            },
+            knowledge={"global": "Graph model."},
+        )
+
+    def test_a_scope_that_is_not_a_name_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Agent 'researcher' has an invalid 'knowledge.1': "
+            r"Input should be a valid string \(got 5\)",
+        ) as excinfo:
+            self._catalog(["global", 5])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_knowledge_value_that_is_not_a_list_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Agent 'researcher' has an invalid 'knowledge': "
+            r"Input should be a valid list \(got 'global'\)",
+        ) as excinfo:
+            self._catalog("global")
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_nested_list_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"Agent 'researcher' has an invalid 'knowledge.0': "
+            r"Input should be a valid string \(got \['global'\]\)",
+        ) as excinfo:
+            self._catalog([["global"]])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_null_knowledge_declares_no_scope(self) -> None:
+        assert self._catalog(None).get("researcher").knowledge_text == ""
+
+    def test_a_bad_scope_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    knowledge: [global, 5]
+            """))
+        with pytest.raises(ValueError, match=r"Agent 'researcher' has an invalid 'knowledge.1'"):
+            load_agent_catalog(path)
+
+
 # ---------------------------------------------------------------------------
 # load_agent_catalog with knowledge_dir
 # ---------------------------------------------------------------------------
