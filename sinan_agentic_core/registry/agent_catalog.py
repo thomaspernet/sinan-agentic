@@ -1028,11 +1028,25 @@ def _resolve_knowledge(
     return "\n\n".join(parts)
 
 
+class _DeclaredKnowledgeFile(BaseModel):
+    """One ``knowledge/*.yaml`` file: the knowledge text of its scope."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = ""
+
+
 def _load_knowledge_dir(knowledge_dir: Path) -> dict[str, str]:
     """Load all YAML files from a knowledge directory.
 
     Each file's stem becomes the scope name (e.g., ``global.yaml`` -> ``"global"``).
-    Each file must have a ``content`` key with the knowledge text.
+    Each file is a mapping whose only key is ``content``, the knowledge text. An
+    empty file, or an empty ``content``, declares no knowledge for its scope.
+
+    Raises:
+        ValueError: When a file is not a mapping, its ``content`` is not a string
+            (``content: [x]``), or it carries any other key (a misspelt
+            ``contents:``). The message names the file's scope and the key.
     """
     try:
         import yaml
@@ -1045,8 +1059,10 @@ def _load_knowledge_dir(knowledge_dir: Path) -> dict[str, str]:
     knowledge: dict[str, str] = {}
     for yaml_file in sorted(knowledge_dir.glob("*.yaml")):
         with open(yaml_file, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        content = data.get("content", "")
+            data = yaml.safe_load(f)
+        owner = f"Knowledge file '{yaml_file.stem}'"
+        declared = {} if data is None else data
+        content = validate_declared(_DeclaredKnowledgeFile, owner, declared).content
         if content:
             knowledge[yaml_file.stem] = content
     return knowledge
@@ -1066,8 +1082,9 @@ def load_agent_catalog(
     Args:
         path: Path to the agents.yaml file.
         knowledge_dir: Optional path to a directory containing knowledge
-            YAML files (one per scope). Each file must have a ``content``
-            key. If relative, resolved against the agents.yaml parent dir.
+            YAML files (one per scope). Each file holds a ``content`` key
+            and nothing else. If relative, resolved against the agents.yaml
+            parent dir.
 
     Returns:
         AgentCatalog with all agent entries and pre-loaded knowledge.
@@ -1087,7 +1104,8 @@ def load_agent_catalog(
             agent entry carries a key the catalog does not read, or the
             ``mcp_servers`` block is not a mapping of
             server names to blocks, or a server's block, its ``tools`` and
-            ``write_tools`` lists included, is invalid.
+            ``write_tools`` lists included, is invalid, or a knowledge file is
+            not a mapping holding a string ``content`` and nothing else.
     """
     try:
         import yaml
