@@ -247,6 +247,20 @@ def test_agent_catalog_get_mcp_server_rejects_a_resolved_tool_that_is_not_a_name
         catalog.get_mcp_server("knowledge_graph", config=Config())
 
 
+def test_agent_catalog_get_mcp_server_rejects_a_declared_tool_that_is_not_a_name():
+    """A non-name entry is not dropped by resolution: it fails, naming the list and position."""
+    catalog = AgentCatalog(
+        tool_groups={},
+        raw_agents={},
+        raw_mcp_servers={"knowledge_graph": {"write_tools": ["save", 5]}},
+    )
+
+    with pytest.raises(
+        ValueError, match="MCP server 'knowledge_graph' has an invalid 'write_tools.1'"
+    ):
+        catalog.get_mcp_server("knowledge_graph")
+
+
 def test_agent_catalog_get_mcp_server_ignores_a_late_edit_to_the_callers_block():
     """The catalog copies the server blocks, so a caller's later edit does not reach them."""
     raw_mcp_servers = {
