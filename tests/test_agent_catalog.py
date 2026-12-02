@@ -843,6 +843,62 @@ class TestDeclaredToolGroupsAreValidatedAtLoad:
             load_agent_catalog(path)
 
 
+class TestDeclaredAgentsBlockIsValidatedAtLoad:
+    """The ``agents:`` block is a mapping of agent names to entry mappings, checked at load."""
+
+    @staticmethod
+    def _catalog(raw_agents: Any) -> AgentCatalog:
+        return AgentCatalog(tool_groups={}, raw_agents=raw_agents)
+
+    def test_a_block_that_is_not_a_mapping_fails(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'agents' block is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            self._catalog(["researcher"])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_an_entry_that_is_not_a_mapping_names_the_agent(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The 'agents' block has an invalid 'researcher': "
+            r"Input should be a valid dictionary \(got 'model'\)",
+        ) as excinfo:
+            self._catalog({"researcher": "model"})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_null_block_declares_no_agent(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text("agents:\n")
+
+        assert load_agent_catalog(path).list_agents() == []
+
+    def test_a_list_block_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text("agents: [researcher]\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"The 'agents' block is invalid: Input should be a valid dictionary",
+        ) as excinfo:
+            load_agent_catalog(path)
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_scalar_entry_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text("agents:\n  researcher: oops\n")
+
+        with pytest.raises(
+            ValueError,
+            match=r"The 'agents' block has an invalid 'researcher': "
+            r"Input should be a valid dictionary \(got 'oops'\)",
+        ):
+            load_agent_catalog(path)
+
+
 # ---------------------------------------------------------------------------
 # load_agent_catalog with knowledge_dir
 # ---------------------------------------------------------------------------
