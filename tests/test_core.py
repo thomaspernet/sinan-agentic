@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from agents import (
     Agent,
+    CodeInterpreterTool,
     GuardrailFunctionOutput,
     MaxTurnsExceeded,
     ModelBehaviorError,
@@ -38,6 +39,7 @@ from sinan_agentic_core.core.output_recovery import recover_invalid_final_output
 from sinan_agentic_core.core.stream_preview import tool_output_preview
 from sinan_agentic_core.core.tool_output_trim import ToolOutputTrimConfig
 from sinan_agentic_core.models.context import AgentContext
+from sinan_agentic_core.registry.agent_catalog import AgentCatalog
 from sinan_agentic_core.registry.agent_registry import AgentDefinition, AgentRegistry
 from sinan_agentic_core.registry.guardrail_registry import (
     GuardrailCategory,
@@ -300,39 +302,34 @@ class TestCreateAgent:
         assert agent.name == "hosted_agent"
         assert mock_tool in agent.tools
 
+    async def test_hosted_tools_declared_in_yaml_reach_the_agent(self, runner):
+        entry = AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "analyst": {
+                    "model": "gpt-4o",
+                    "description": "Analyses data",
+                    "hosted_tools": [
+                        {"name": "code_interpreter", "config": {"memory_limit": "4g"}}
+                    ],
+                }
+            },
+        ).get("analyst")
+        python_tool = Mock()
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="analyst",
+                description=entry.description,
+                instructions="test",
+                hosted_tools=[*entry.build_hosted_tools(), lambda: python_tool],
+            )
+        )
 
-# ------------------------------------------------------------------ #
-# _build_hosted_tools
-# ------------------------------------------------------------------ #
+        agent = await runner.create_agent("analyst", AgentContext(database_connector=Mock()))
 
-
-class TestBuildHostedTools:
-    def test_callable_factory(self, runner):
-        mock_tool = Mock()
-        tools = runner._build_hosted_tools([lambda: mock_tool])
-        assert len(tools) == 1
-        assert tools[0] is mock_tool
-
-    def test_direct_instance(self, runner):
-        # A non-callable instance should be passed through directly
-        # Actually, str IS callable. Use an object that isn't callable.
-        class NonCallable:
-            pass
-
-        obj = NonCallable()
-        tools = runner._build_hosted_tools([obj])
-        assert len(tools) == 1
-        assert tools[0] is obj
-
-    def test_factory_error_handled(self, runner):
-        def bad_factory():
-            raise RuntimeError("broken")
-
-        tools = runner._build_hosted_tools([bad_factory])
-        assert len(tools) == 0
-
-    def test_empty_list(self, runner):
-        assert runner._build_hosted_tools([]) == []
+        (code_interpreter,) = [t for t in agent.tools if isinstance(t, CodeInterpreterTool)]
+        assert code_interpreter.tool_config["container"] == {"type": "auto", "memory_limit": "4g"}
+        assert python_tool in agent.tools
 
 
 # ------------------------------------------------------------------ #

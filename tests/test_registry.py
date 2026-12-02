@@ -999,6 +999,39 @@ class TestAgentFactory:
         agent = create_agent_from_registry("_override_agent", model_override="gpt-4o")
         assert agent.model == "gpt-4o"
 
+    def test_hosted_tools_reach_the_agent(self):
+        from agents import CodeInterpreterTool
+
+        from sinan_agentic_core.registry.agent_catalog import AgentCatalog
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        entry = AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "_hosted_agent": {
+                    "model": "gpt-4o",
+                    "description": "Analyses data",
+                    "hosted_tools": ["code_interpreter"],
+                }
+            },
+        ).get("_hosted_agent")
+        python_tool = Mock()
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_hosted_agent",
+                description=entry.description,
+                instructions="test",
+                hosted_tools=[*entry.build_hosted_tools(), lambda: python_tool],
+            )
+        )
+
+        agent = create_agent_from_registry("_hosted_agent")
+
+        (code_interpreter,) = [t for t in agent.tools if isinstance(t, CodeInterpreterTool)]
+        assert code_interpreter.tool_config["container"] == {"type": "auto"}
+        assert python_tool in agent.tools
+
 
 # -- AgentFactory guardrail wiring ---------------------------------------------
 

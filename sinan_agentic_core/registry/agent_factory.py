@@ -27,6 +27,7 @@ from agents import Agent
 from ..core.model_settings import apply_declared_model_settings
 from .agent_registry import get_agent_registry
 from .guardrail_registry import attach_tool_input_guardrails, get_guardrail_registry
+from .hosted_tools import resolve_hosted_tools
 from .tool_registry import get_tool_registry
 
 
@@ -37,8 +38,9 @@ def create_agent_from_registry(
     """Build an Agent instance from registry definitions.
 
     Looks up the AgentDefinition by name, resolves its tool references through
-    the ToolRegistry and its guardrail references through the GuardrailRegistry,
-    and returns a fully configured Agent. Each guardrail lands in the SDK slot
+    the ToolRegistry, its hosted tools (declared in ``agents.yaml`` or built in
+    Python) through :func:`resolve_hosted_tools`, and its guardrail references
+    through the GuardrailRegistry, and returns a fully configured Agent. Each guardrail lands in the SDK slot
     its category maps to: ``input`` and ``output`` on the agent, ``tool_input``
     on the agent's local function tools. A declared ``model_retry`` policy, a
     declared ``model_timeout`` and a declared ``effort``, ``verbosity`` and
@@ -111,7 +113,10 @@ def create_agent_from_registry(
 
     guardrails = guardrail_registry.resolve(agent_def.guardrails)
     tools = attach_tool_input_guardrails(
-        tool_registry.get_tool_functions(agent_def.tools),
+        [
+            *tool_registry.get_tool_functions(agent_def.tools),
+            *resolve_hosted_tools(agent_def.hosted_tools),
+        ],
         guardrails.tool_input_guardrails,
     )
 

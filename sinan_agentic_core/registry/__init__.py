@@ -23,6 +23,11 @@ from .guardrail_registry import (
     get_guardrail_registry,
     register_guardrail,
 )
+from .hosted_tools import (
+    CodeInterpreterNetworkPolicy,
+    CodeInterpreterSettings,
+    HostedToolSettings,
+)
 from .tool_catalog import ToolCatalog, ToolMCPConfig, ToolYamlEntry, load_tool_catalog
 from .tool_registry import (
     ToolDefinition,
@@ -46,6 +51,9 @@ __all__ = [
     "CapabilityRegistry",
     "get_capability_registry",
     "register_capability",
+    "CodeInterpreterNetworkPolicy",
+    "CodeInterpreterSettings",
+    "HostedToolSettings",
     "ToolRegistry",
     "get_tool_registry",
     "register_tool",
