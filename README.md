@@ -606,7 +606,7 @@ catalog = load_tool_catalog("tools.yaml")
 catalog.enrich_registry(get_tool_registry())
 ```
 
-Those five fields plus the optional `mcp` block are the whole of a tool entry, and an unrecognized key there is rejected when the catalog resolves the tool — a misspelled `recovery_hints` fails at startup rather than leaving the tool without a hint.
+Those five fields plus the optional `mcp` block are the whole of a tool entry. Every entry is validated when the catalog loads: an unrecognized key or a value of the wrong type fails `load_tool_catalog()` with a `ValueError` naming the tool and the key — a misspelled `recovery_hints` reads `Tool 'search_database' has an invalid 'recovery_hints'` at startup rather than leaving the tool without a hint.
 
 ### How the merge works
 

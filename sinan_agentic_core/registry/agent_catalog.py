@@ -42,10 +42,10 @@ import copy
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 from agents import Tool
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.capabilities import Capability
 from ..core.model_retry import ModelRetryConfig
@@ -57,6 +57,7 @@ from .capability_registry import (
     CapabilityNotFoundError,
     get_capability_registry,
 )
+from .declared_config import ConfigT, validate_declared
 from .hosted_tools import HOSTED_TOOL_SETTINGS, HostedToolSettings
 
 if TYPE_CHECKING:
@@ -291,33 +292,6 @@ def _parse_capabilities(agent_name: str, raw: Any) -> list[CapabilityRef]:
 
 
 # ---------------------------------------------------------------------------
-# Declared config validation
-# ---------------------------------------------------------------------------
-
-_ConfigT = TypeVar("_ConfigT", bound=BaseModel)
-
-
-def _validate_declared(model: type[_ConfigT], owner: str, raw: Any) -> _ConfigT:
-    """Validate *raw* as *model*, naming *owner* and the offending key on failure.
-
-    Raises:
-        ValueError: When a value is not one the model accepts (``effort: hihg``),
-            when *raw* carries a key the model does not define (models declared
-            with ``extra="forbid"``), or when a cross-field check fails.
-    """
-    try:
-        return model.model_validate(raw)
-    except ValidationError as exc:
-        error = exc.errors()[0]
-        if not error["loc"]:
-            raise ValueError(f"{owner} is invalid: {error['msg']}") from exc
-        key = ".".join(str(part) for part in error["loc"])
-        raise ValueError(
-            f"{owner} has an invalid '{key}': {error['msg']} (got {error.get('input')!r})"
-        ) from exc
-
-
-# ---------------------------------------------------------------------------
 # Optional config blocks
 # ---------------------------------------------------------------------------
 
@@ -335,8 +309,8 @@ def _parse_optional_block(
     agent_name: str,
     raw: dict[str, Any],
     key: str,
-    model: type[_ConfigT],
-) -> _ConfigT | None:
+    model: type[ConfigT],
+) -> ConfigT | None:
     """Validate the optional config block *key* on an agent entry as *model*.
 
     Every optional block is fully defaulted, so an empty mapping is a
@@ -351,7 +325,7 @@ def _parse_optional_block(
     block = raw.get(key)
     if block is None:
         return None
-    return _validate_declared(model, f"Agent '{agent_name}' {key}", block)
+    return validate_declared(model, f"Agent '{agent_name}' {key}", block)
 
 
 def _parse_optional_blocks(agent_name: str, raw: dict[str, Any]) -> _OptionalBlocks:
@@ -382,7 +356,7 @@ def _resolve_declared_model_settings(
         for key in DeclaredModelSettings.model_fields
         if raw_agent.get(key) is not None
     }
-    own = _validate_declared(DeclaredModelSettings, f"Agent '{agent_name}'", declared)
+    own = validate_declared(DeclaredModelSettings, f"Agent '{agent_name}'", declared)
     return defaults.model_copy(update=own.model_dump(exclude_none=True))
 
 
@@ -440,7 +414,7 @@ def _parse_hosted_tools(agent_name: str, raw: Any) -> list[HostedToolSettings]:
         if settings_model is None:
             available = ", ".join(sorted(HOSTED_TOOL_SETTINGS))
             raise ValueError(f"{entry} names unknown hosted tool {name!r}. Available: {available}")
-        parsed.append(_validate_declared(settings_model, f"{entry} ({name})", config))
+        parsed.append(validate_declared(settings_model, f"{entry} ({name})", config))
     return parsed
 
 
@@ -504,7 +478,7 @@ class AgentCatalog:
         self._knowledge: dict[str, str] = dict(knowledge or {})
         self._raw_mcp_servers: dict[str, dict[str, Any]] = copy.deepcopy(raw_mcp_servers or {})
 
-        defaults = _validate_declared(
+        defaults = validate_declared(
             DeclaredModelSettings, "The 'defaults' block", model_defaults or {}
         )
         # Resolved once, here, so an invalid value fails the load that declared it
