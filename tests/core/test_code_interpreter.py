@@ -259,6 +259,25 @@ class TestAgentsCarryingTheToolAskForItsOutputs:
 
         assert CODE_INTERPRETER_OUTPUTS_INCLUDE in (agent.model_settings.response_include or [])
 
+    def test_the_registry_factory_builds_the_agent_asking(self) -> None:
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+
+        registry = AgentRegistry()
+        registry.register(
+            AgentDefinition(
+                name=AGENT_NAME,
+                description="analyses data",
+                instructions="analyse",
+                hosted_tools=[_code_interpreter_tool],
+            )
+        )
+        with patch(
+            "sinan_agentic_core.registry.agent_factory.get_agent_registry", return_value=registry
+        ):
+            agent = create_agent_from_registry(AGENT_NAME)
+
+        assert agent.model_settings.response_include == [CODE_INTERPRETER_OUTPUTS_INCLUDE]
+
     def test_the_chat_service_asks_for_a_pre_built_agent_without_touching_it(self) -> None:
         own = Agent(name=AGENT_NAME, tools=[_code_interpreter_tool()])
 

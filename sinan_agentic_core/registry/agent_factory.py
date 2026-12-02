@@ -24,6 +24,7 @@ from typing import Any
 
 from agents import Agent
 
+from ..core.code_interpreter import request_code_interpreter_outputs
 from ..core.model_settings import apply_declared_model_settings
 from .agent_registry import get_agent_registry
 from .guardrail_registry import attach_tool_input_guardrails, get_guardrail_registry
@@ -47,7 +48,8 @@ def create_agent_from_registry(
     ``reasoning_summary`` all ride on the agent's model settings, so transient
     model-API failures retry inside the SDK instead of failing the run, no
     single attempt hangs past the declared bound, and the model reasons and
-    answers as declared.
+    answers as declared. An agent carrying a code interpreter also asks for the
+    call's outputs, so its logs and images come back on the call.
 
     NOTE: run-level settings are not wired here — they belong to the run, not
     the agent, so a caller driving ``Runner`` themselves passes them in.
@@ -136,6 +138,7 @@ def create_agent_from_registry(
         verbosity=agent_def.verbosity,
         reasoning_summary=agent_def.reasoning_summary,
     )
+    model_settings = request_code_interpreter_outputs(model_settings, tools)
     if model_settings is not None:
         agent_kwargs["model_settings"] = model_settings
 
