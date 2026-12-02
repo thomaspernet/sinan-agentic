@@ -259,6 +259,35 @@ class TestLoadLLMProviderConfig:
         with pytest.raises(KeyError, match="llm"):
             load_llm_provider_config(path)
 
+    @pytest.mark.parametrize("content", ["", "null\n", "~\n"])
+    def test_null_root_reads_as_empty(self, tmp_path: Path, content: str):
+        path = tmp_path / "llm.yaml"
+        path.write_text(content)
+        with pytest.raises(KeyError, match="Section 'llm' not found"):
+            load_llm_provider_config(path)
+
+    @pytest.mark.parametrize(
+        ("content", "type_name"),
+        [
+            ("false\n", "bool"),
+            ("0\n", "int"),
+            ('""\n', "str"),
+            ("[llm]\n", "list"),
+            ('"a llm b"\n', "str"),
+            ("7\n", "int"),
+        ],
+    )
+    def test_non_mapping_root_raises_naming_file(
+        self, tmp_path: Path, content: str, type_name: str
+    ):
+        path = tmp_path / "llm.yaml"
+        path.write_text(content)
+        with pytest.raises(TypeError) as excinfo:
+            load_llm_provider_config(path)
+        message = str(excinfo.value)
+        assert str(path) in message
+        assert f"got {type_name}." in message
+
     def test_missing_file_raises(self, tmp_path: Path):
         with pytest.raises(FileNotFoundError):
             load_llm_provider_config(tmp_path / "nope.yaml")
