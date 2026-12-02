@@ -1086,6 +1086,89 @@ class TestAgentFactory:
 
         assert create_agent_from_registry("_no_handoff_agent").handoffs == []
 
+    def test_agents_named_in_tools_are_wrapped_as_sub_agent_tools(self, echo_tool):
+        from dataclasses import dataclass
+
+        from sinan_agentic_core.core.errors import structured_tool_error
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+        from sinan_agentic_core.registry.tool_registry import get_tool_registry
+
+        @dataclass
+        class WriterRequest:
+            operation: str
+
+        get_tool_registry().register(
+            ToolDefinition(
+                name="_sub_echo",
+                function=echo_tool,
+                description="echo",
+                category="cat",
+                parameters_description="p",
+                returns_description="r",
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_writer",
+                description="Writes records",
+                instructions="You write.",
+                model="gpt-4o",
+                as_tool_parameters=WriterRequest,
+                as_tool_max_turns=8,
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_parent",
+                description="parent",
+                instructions="You delegate.",
+                tools=["_sub_writer", "_sub_echo", "__missing_sub_tool__"],
+            )
+        )
+
+        with patch.object(Agent, "as_tool", autospec=True, side_effect=Agent.as_tool) as as_tool:
+            agent = create_agent_from_registry("_sub_parent", model_override="gpt-4.1")
+
+        assert [tool.name for tool in agent.tools] == ["_sub_writer", "echo"]
+        assert "operation" in agent.tools[0].params_json_schema["properties"]
+        (call,) = as_tool.call_args_list
+        sub_agent = call.args[0]
+        assert sub_agent.name == "_sub_writer"
+        assert sub_agent.model == "gpt-4o"
+        assert call.kwargs["tool_description"] == "Writes records"
+        assert call.kwargs["max_turns"] == 8
+        assert call.kwargs["failure_error_function"] is structured_tool_error
+        assert "run_config" not in call.kwargs
+
+    def test_a_sub_agent_tool_runs_on_the_sub_agents_own_run_config(self):
+        from sinan_agentic_core.core.tool_output_trim import ToolOutputTrimConfig
+        from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
+        from sinan_agentic_core.registry.agent_registry import get_agent_registry
+
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_trimming",
+                description="Reads a lot",
+                instructions="You read.",
+                tool_output_trim=ToolOutputTrimConfig(max_output_chars=4000),
+            )
+        )
+        get_agent_registry().register(
+            AgentDefinition(
+                name="_sub_trim_parent",
+                description="parent",
+                instructions="You delegate.",
+                tools=["_sub_trimming"],
+            )
+        )
+
+        with patch.object(Agent, "as_tool", autospec=True, side_effect=Agent.as_tool) as as_tool:
+            create_agent_from_registry("_sub_trim_parent")
+
+        (call,) = as_tool.call_args_list
+        assert call.kwargs["run_config"].call_model_input_filter is not None
+
 
 # -- AgentFactory guardrail wiring ---------------------------------------------
 
