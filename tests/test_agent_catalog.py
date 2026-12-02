@@ -27,6 +27,7 @@ from sinan_agentic_core.registry.agent_catalog import (
     AgentCatalog,
     AgentYamlEntry,
     CapabilityRef,
+    _check_capabilities_registered,
     _check_condition,
     _load_knowledge_dir,
     _parse_capabilities,
@@ -1049,59 +1050,164 @@ def spy_capability_registered():
 
 
 class TestParseCapabilities:
-    def test_empty_returns_empty(self) -> None:
-        assert _parse_capabilities("a", []) == []
-        assert _parse_capabilities("a", None) == []
+    def test_an_empty_null_or_missing_list_declares_none(self) -> None:
+        assert _parse_capabilities("a", {"capabilities": []}) == []
+        assert _parse_capabilities("a", {"capabilities": None}) == []
+        assert _parse_capabilities("a", {}) == []
 
     def test_string_form(self) -> None:
-        refs = _parse_capabilities("a", ["turn_budget"])
+        refs = _parse_capabilities("a", {"capabilities": ["turn_budget"]})
         assert refs == [CapabilityRef(name="turn_budget", config={})]
 
     def test_dict_form_with_config(self) -> None:
         refs = _parse_capabilities(
             "a",
-            [{"name": "turn_budget", "config": {"default_turns": 5}}],
+            {"capabilities": [{"name": "turn_budget", "config": {"default_turns": 5}}]},
         )
         assert refs == [CapabilityRef(name="turn_budget", config={"default_turns": 5})]
 
     def test_dict_form_without_config(self) -> None:
-        refs = _parse_capabilities("a", [{"name": "error_recovery"}])
+        refs = _parse_capabilities("a", {"capabilities": [{"name": "error_recovery"}]})
         assert refs == [CapabilityRef(name="error_recovery", config={})]
 
     def test_dict_form_with_null_config(self) -> None:
-        # YAML may parse a missing value as None — must normalize to {}.
-        refs = _parse_capabilities("a", [{"name": "turn_budget", "config": None}])
+        # YAML parses a key with no value as None — it declares an empty config.
+        refs = _parse_capabilities("a", {"capabilities": [{"name": "turn_budget", "config": None}]})
         assert refs == [CapabilityRef(name="turn_budget", config={})]
 
-    def test_unknown_name_raises(self) -> None:
-        with pytest.raises(CapabilityNotFoundError, match="unknown capability"):
-            _parse_capabilities("a", ["does_not_exist"])
+    def test_an_unknown_name_is_not_checked_here(self) -> None:
+        refs = _parse_capabilities("a", {"capabilities": ["does_not_exist"]})
+        assert refs == [CapabilityRef(name="does_not_exist")]
 
-    def test_missing_name_key_raises(self) -> None:
-        with pytest.raises(ValueError, match="missing the required 'name'"):
-            _parse_capabilities("a", [{"config": {}}])
-
-    def test_invalid_item_type_raises(self) -> None:
-        with pytest.raises(TypeError, match="must be a string or mapping"):
-            _parse_capabilities("a", [123])
-
-    def test_non_list_raises(self) -> None:
-        with pytest.raises(TypeError, match="expected a list"):
-            _parse_capabilities("a", {"name": "turn_budget"})
-
-    def test_config_that_is_not_a_mapping_names_the_agent_and_entry(self) -> None:
+    def test_a_list_that_is_not_a_list_names_the_agent_and_key(self) -> None:
         with pytest.raises(
-            ValueError, match=r"Agent 'a' capabilities\[1\] has an invalid 'config'"
+            ValueError,
+            match=r"Agent 'a' has an invalid 'capabilities': "
+            r"Input should be a valid list \(got 'turn_budget'\)",
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": "turn_budget"})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_an_entry_that_is_neither_a_name_nor_a_mapping_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.1': .* \(got 5\)"
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": ["turn_budget", 5]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_mapping_without_a_name_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.0.name': Field required"
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": [{"config": {}}]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_config_that_is_not_a_mapping_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.1.config'"
         ) as excinfo:
             _parse_capabilities(
-                "a", ["error_recovery", {"name": "turn_budget", "config": ["not", "a", "map"]}]
+                "a",
+                {
+                    "capabilities": [
+                        "error_recovery",
+                        {"name": "turn_budget", "config": ["not", "a", "map"]},
+                    ]
+                },
             )
 
         assert isinstance(excinfo.value.__cause__, ValidationError)
 
-    def test_name_that_is_not_a_string_names_the_agent_and_entry(self) -> None:
-        with pytest.raises(ValueError, match=r"Agent 'a' capabilities\[0\] has an invalid 'name'"):
-            _parse_capabilities("a", [{"name": 5}])
+    def test_a_name_that_is_not_a_string_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.0.name'"
+        ) as excinfo:
+            _parse_capabilities("a", {"capabilities": [{"name": 5}]})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_misspelt_key_on_a_mapping_names_its_position(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'a' has an invalid 'capabilities.0.conifg'"
+        ) as excinfo:
+            _parse_capabilities(
+                "a", {"capabilities": [{"name": "turn_budget", "conifg": {"default_turns": 5}}]}
+            )
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+
+class TestCheckCapabilitiesRegistered:
+    def test_registered_names_pass(self) -> None:
+        _check_capabilities_registered("a", [CapabilityRef(name="turn_budget")])
+
+    def test_an_unknown_name_names_the_agent_and_capability(self) -> None:
+        with pytest.raises(
+            CapabilityNotFoundError,
+            match=r"Agent 'a' references unknown capability 'does_not_exist'",
+        ):
+            _check_capabilities_registered("a", [CapabilityRef(name="does_not_exist")])
+
+
+class TestDeclaredCapabilitiesAreValidatedAtLoad:
+    """The list's shape is checked at load; whether each name is registered, on get()."""
+
+    @staticmethod
+    def _catalog(capabilities: Any) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups=None,
+            raw_agents={
+                "researcher": {
+                    "model": "fast",
+                    "description": "Reads papers",
+                    "capabilities": capabilities,
+                },
+            },
+        )
+
+    def test_a_list_that_is_not_a_list_fails_at_load(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'researcher' has an invalid 'capabilities'"
+        ) as excinfo:
+            self._catalog("turn_budget")
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_an_entry_that_is_not_a_name_fails_at_load(self) -> None:
+        with pytest.raises(
+            ValueError, match=r"Agent 'researcher' has an invalid 'capabilities.0'"
+        ) as excinfo:
+            self._catalog([5])
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_a_capability_registered_after_load_resolves_on_get(self) -> None:
+        name = "_test_late_capability"
+        catalog = self._catalog([name])
+
+        @register_capability(name)
+        def factory(config: dict[str, Any]) -> Capability:
+            return _SpyCapability(**config)
+
+        try:
+            assert catalog.get("researcher").capabilities == [CapabilityRef(name=name)]
+        finally:
+            get_capability_registry()._factories.pop(name, None)
+
+    def test_a_bad_entry_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    capabilities: [5]
+            """))
+        with pytest.raises(ValueError, match=r"Agent 'researcher' has an invalid 'capabilities.0'"):
+            load_agent_catalog(path)
 
 
 class TestCatalogParsesCapabilitiesBlock:

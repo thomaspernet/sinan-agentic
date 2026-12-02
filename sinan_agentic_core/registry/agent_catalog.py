@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agents import Tool
-from pydantic import BaseModel, ConfigDict, Field, RootModel
+from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 
 from ..core.capabilities import Capability
 from ..core.model_retry import ModelRetryConfig
@@ -88,10 +88,27 @@ class CapabilityRef(BaseModel):
           - name: turn_budget
             config: { default_turns: 10 }
           - name: my_custom_capability
+          - error_recovery
+
+    A bare name is a reference with no config, and a null ``config`` is an
+    empty one. Unknown keys are rejected, so a misspelt ``config`` fails the
+    load instead of being dropped.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     config: dict[str, Any] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_a_bare_name(cls, value: Any) -> Any:
+        return {"name": value} if isinstance(value, str) else value
+
+    @field_validator("config", mode="before")
+    @classmethod
+    def _null_config_is_empty(cls, value: Any) -> Any:
+        return {} if value is None else value
 
 
 class DeclaredModelSettings(BaseModel):
@@ -281,50 +298,50 @@ def _resolve_tools(
 # ---------------------------------------------------------------------------
 
 
-def _parse_capabilities(agent_name: str, raw: Any) -> list[CapabilityRef]:
-    """Parse the ``capabilities:`` list on an agent entry and validate names.
+class _DeclaredCapabilities(BaseModel):
+    """The ``capabilities:`` list on an agent entry: the capabilities it adds."""
 
-    Accepts the explicit list form documented on :class:`CapabilityRef`.
-    Each entry must be either a string (name only) or a mapping with a
-    ``name`` key and optional ``config`` mapping. Unknown capability names
-    raise :class:`CapabilityNotFoundError`.
+    model_config = ConfigDict(extra="forbid")
+
+    capabilities: list[CapabilityRef] = []
+
+
+def _parse_capabilities(agent_name: str, raw: dict[str, Any]) -> list[CapabilityRef]:
+    """Validate the ``capabilities:`` list on an agent entry and return its references.
+
+    Each entry is a name or a mapping with a ``name`` and an optional
+    ``config``, as documented on :class:`CapabilityRef`. A key the agent leaves
+    out, or sets to null, declares no capability. Whether a name is registered
+    is not checked here: a capability may be registered after the catalog
+    loads, so :func:`_check_capabilities_registered` runs on ``get()``.
 
     Raises:
-        ValueError: When a mapping entry is missing its ``name``, or its
-            ``name`` is not a string or its ``config`` not a mapping. The message
-            names the agent, the entry and the offending key.
+        ValueError: When ``capabilities`` is not a list, an entry is neither a
+            name nor a mapping (``capabilities: [5]``), or a mapping entry has
+            no ``name``, a ``name`` that is not a string, a ``config`` that is
+            not a mapping or a key :class:`CapabilityRef` does not define. The
+            message names the agent and the entry's position
+            (``capabilities.0``).
     """
-    if not raw:
-        return []
-    if not isinstance(raw, list):
-        raise TypeError(
-            f"Agent '{agent_name}' has invalid 'capabilities' — "
-            f"expected a list, got {type(raw).__name__}."
-        )
+    declared = {"capabilities": raw["capabilities"]} if raw.get("capabilities") is not None else {}
+    return validate_declared(_DeclaredCapabilities, f"Agent '{agent_name}'", declared).capabilities
 
+
+def _check_capabilities_registered(agent_name: str, refs: list[CapabilityRef]) -> None:
+    """Fail when *refs* names a capability the registry does not hold.
+
+    Raises:
+        CapabilityNotFoundError: Naming the agent, the unknown capability and
+            the registered ones.
+    """
     registry = get_capability_registry()
-    refs: list[CapabilityRef] = []
-    for index, item in enumerate(raw):
-        entry = f"Agent '{agent_name}' capabilities[{index}]"
-        if isinstance(item, str):
-            ref = CapabilityRef(name=item)
-        elif isinstance(item, dict):
-            if "name" not in item:
-                raise ValueError(f"{entry} is missing the required 'name' key.")
-            ref = validate_declared(
-                CapabilityRef, entry, {"name": item["name"], "config": item.get("config") or {}}
-            )
-        else:
-            raise TypeError(f"{entry} must be a string or mapping, got {type(item).__name__}.")
-
+    for ref in refs:
         if not registry.is_registered(ref.name):
             available = ", ".join(registry.list_names()) or "<none>"
             raise CapabilityNotFoundError(
                 f"Agent '{agent_name}' references unknown capability "
                 f"'{ref.name}'. Available: {available}"
             )
-        refs.append(ref)
-    return refs
 
 
 # ---------------------------------------------------------------------------
@@ -582,7 +599,9 @@ class AgentCatalog:
                 does not accept, when the ``defaults:`` block or an agent
                 declares an ``effort``, ``verbosity`` or ``reasoning_summary``
                 the model does not accept, an agent's ``knowledge`` is not a
-                list of scope names, an agent's ``hosted_tools`` names an unknown hosted
+                list of scope names, an agent's ``capabilities`` is not a list
+                of capability names or ``name``/``config`` mappings, an
+                agent's ``hosted_tools`` names an unknown hosted
                 tool or settings it does not accept, or an agent's
                 ``turn_budget``, ``model_retry`` or ``tool_output_trim`` block is
                 not a mapping or carries a key or value its model rejects, or an
@@ -611,6 +630,9 @@ class AgentCatalog:
         self._declared_model_settings: dict[str, DeclaredModelSettings] = {
             name: _resolve_declared_model_settings(name, raw, defaults)
             for name, raw in self._raw_agents.items()
+        }
+        self._capabilities: dict[str, list[CapabilityRef]] = {
+            name: _parse_capabilities(name, raw) for name, raw in self._raw_agents.items()
         }
         self._hosted_tools: dict[str, list[HostedToolSettings]] = {
             name: _parse_hosted_tools(name, raw.get("hosted_tools"))
@@ -646,6 +668,8 @@ class AgentCatalog:
         Raises:
             KeyError: If the agent is not defined in agents.yaml, or its tools
                 reference an unknown tool group.
+            CapabilityNotFoundError: If its ``capabilities`` names a capability
+                the registry does not hold.
             ValueError: If the resolved tools list is not a list of tool names.
                 The rest of the entry was validated when the catalog loaded.
         """
@@ -654,17 +678,20 @@ class AgentCatalog:
             raise KeyError(f"Agent '{name}' not found in agents.yaml. " f"Available: {available}")
         # Copied on the way out for the same reason the constructor copies on the
         # way in. Pydantic rebuilds only the containers it has a declared type
-        # for and stops at ``Any``: the values inside a tool rule and inside a
-        # ``CapabilityRef.config`` are handed over as-is, so without these copies
-        # they would be the catalog's own objects and editing a resolved entry
-        # would change what every later ``get()`` returns.
+        # for and stops at ``Any``: the values inside a tool rule are handed over
+        # as-is, so without these copies they would be the catalog's own objects
+        # and editing a resolved entry would change what every later ``get()``
+        # returns.
         raw = copy.deepcopy(self._raw_agents[name])
         entry_keys = copy.deepcopy(self._declared_entry_keys[name])
-        # The blocks were validated at load into mutable models, and Pydantic
-        # hands a model instance through as-is, so each entry gets its own copy.
+        # The blocks and the capability references were validated at load into
+        # mutable models, and Pydantic hands a model instance through as-is — a
+        # ``CapabilityRef.config`` included — so each entry gets its own copy.
         blocks = copy.deepcopy(self._optional_blocks[name])
-
-        capabilities = _parse_capabilities(name, raw.get("capabilities", []))
+        capabilities = copy.deepcopy(self._capabilities[name])
+        # A capability may be registered after the catalog loads, so whether each
+        # name is known is checked here rather than at load.
+        _check_capabilities_registered(name, capabilities)
         declared = self._declared_model_settings[name]
 
         # The tools list resolves against *config*, so it is validated here rather
