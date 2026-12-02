@@ -1281,11 +1281,14 @@ class TestModelTimeout:
         Non-positive and infinite alike: the SDK rejects both, but only once the
         agent is built, so the constraint lives here to fail the load instead.
         """
-        catalog = self._catalog(
-            {"model": "fast", "description": "Reads papers", "model_timeout": declared}
-        )
-        with pytest.raises(ValidationError):
-            catalog.get("researcher")
+        with pytest.raises(
+            ValueError, match="Agent 'researcher' has an invalid 'model_timeout'"
+        ) as excinfo:
+            self._catalog(
+                {"model": "fast", "description": "Reads papers", "model_timeout": declared}
+            )
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
 
     def test_loads_from_yaml(self, tmp_path) -> None:
         path = tmp_path / "agents.yaml"
@@ -1420,6 +1423,100 @@ class TestOptionalBlocksAreValidatedAtLoad:
         with pytest.raises(
             ValueError, match=r"Agent 'researcher' turn_budget has an invalid 'default_turn'"
         ):
+            load_agent_catalog(path)
+
+
+# ---------------------------------------------------------------------------
+# Declared entry keys at load
+# ---------------------------------------------------------------------------
+
+
+class TestDeclaredEntryKeysAreValidatedAtLoad:
+    """A bad scalar key on an agent entry fails the load, naming the agent and the key."""
+
+    @staticmethod
+    def _catalog_of(entry: dict[str, Any]) -> AgentCatalog:
+        return AgentCatalog(
+            tool_groups={},
+            raw_agents={
+                "fine": {"model": "fast", "description": "Declares nothing"},
+                "researcher": entry,
+            },
+        )
+
+    def _catalog(self, **keys: Any) -> AgentCatalog:
+        return self._catalog_of({"model": "fast", "description": "Reads papers", **keys})
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("model", 5),
+            ("description", ["not", "text"]),
+            ("guardrails", "not_a_list"),
+            ("max_turns", "many"),
+            ("error_recovery", "sometimes"),
+            ("invalid_output_recovery", "sometimes"),
+            ("model_timeout", 0),
+            ("tool_rules", ["not", "a", "mapping"]),
+        ],
+    )
+    def test_an_invalid_value_fails_the_load(self, key: str, value: Any) -> None:
+        with pytest.raises(
+            ValueError, match=rf"Agent 'researcher' has an invalid '{key}'"
+        ) as excinfo:
+            self._catalog(**{key: value})
+
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    @pytest.mark.parametrize("key", ["model", "description"])
+    def test_a_missing_required_key_fails_the_load(self, key: str) -> None:
+        entry = {"model": "fast", "description": "Reads papers"}
+        del entry[key]
+
+        with pytest.raises(
+            ValueError, match=rf"Agent 'researcher' has an invalid '{key}': Field required"
+        ):
+            self._catalog_of(entry)
+
+    def test_the_declared_values_reach_the_resolved_entry(self) -> None:
+        entry = self._catalog(
+            guardrails=["no_pii"],
+            max_turns=7,
+            error_recovery=False,
+            invalid_output_recovery=False,
+            model_timeout=12,
+            tool_rules={"discover": {"after": ["think"]}},
+        ).get("researcher")
+
+        assert entry.model == "fast"
+        assert entry.description == "Reads papers"
+        assert entry.guardrails == ["no_pii"]
+        assert entry.max_turns == 7
+        assert entry.error_recovery is False
+        assert entry.invalid_output_recovery is False
+        assert entry.model_timeout == 12.0
+        assert entry.tool_rules == {"discover": {"after": ["think"]}}
+
+    def test_undeclared_keys_take_their_defaults(self) -> None:
+        entry = self._catalog().get("researcher")
+
+        assert entry.guardrails == []
+        assert entry.max_turns is None
+        assert entry.error_recovery is True
+        assert entry.invalid_output_recovery is True
+        assert entry.model_timeout is None
+        assert entry.tool_rules == {}
+
+    def test_a_bad_value_in_yaml_fails_load_agent_catalog(self, tmp_path) -> None:
+        path = tmp_path / "agents.yaml"
+        path.write_text(textwrap.dedent("""\
+                agents:
+                  researcher:
+                    model: fast
+                    description: Reads papers
+                    max_turns: many
+            """))
+        with pytest.raises(ValueError, match=r"Agent 'researcher' has an invalid 'max_turns'"):
             load_agent_catalog(path)
 
 

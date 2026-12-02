@@ -172,37 +172,79 @@ def test_agent_catalog_get_mcp_server():
     assert config.prompts[0].name == "research"
 
 
-def test_agent_catalog_get_mcp_server_rejects_an_unrecognized_key():
-    """The whole raw block reaches the model, so a typo fails instead of exposing nothing."""
-    catalog = AgentCatalog(
-        tool_groups={},
-        raw_agents={},
-        raw_mcp_servers={
-            "knowledge_graph": {
-                "description": "My knowledge graph",
-                "write-tools": ["create_page"],
+def test_agent_catalog_rejects_an_unrecognized_mcp_server_key_at_load():
+    """The whole raw block reaches the model at load, so a typo fails instead of exposing nothing."""
+    with pytest.raises(
+        ValueError, match="MCP server 'knowledge_graph' has an invalid 'write-tools'"
+    ) as excinfo:
+        AgentCatalog(
+            tool_groups={},
+            raw_agents={},
+            raw_mcp_servers={
+                "knowledge_graph": {
+                    "description": "My knowledge graph",
+                    "write-tools": ["create_page"],
+                },
             },
-        },
-    )
+        )
 
-    with pytest.raises(ValidationError, match="write-tools"):
-        catalog.get_mcp_server("knowledge_graph")
+    assert isinstance(excinfo.value.__cause__, ValidationError)
 
 
-def test_agent_catalog_get_mcp_server_rejects_an_unrecognized_resource_key():
+def test_agent_catalog_rejects_an_unrecognized_mcp_resource_key_at_load():
     """Nested entries are validated by the model's own fields, on the same terms."""
+    with pytest.raises(
+        ValueError, match="MCP server 'knowledge_graph' has an invalid 'resources.0.descriptions'"
+    ):
+        AgentCatalog(
+            tool_groups={},
+            raw_agents={},
+            raw_mcp_servers={
+                "knowledge_graph": {
+                    "resources": [{"uri": "test://project", "descriptions": "Project"}],
+                },
+            },
+        )
+
+
+def test_agent_catalog_rejects_a_wrong_shaped_mcp_server_value_at_load():
+    """A value of the wrong shape names the server and the key."""
+    with pytest.raises(
+        ValueError, match="MCP server 'knowledge_graph' has an invalid 'description'"
+    ):
+        AgentCatalog(
+            tool_groups={},
+            raw_agents={},
+            raw_mcp_servers={"knowledge_graph": {"description": ["not", "a", "string"]}},
+        )
+
+
+def test_agent_catalog_rejects_an_mcp_server_block_that_is_not_a_mapping():
+    """A block that is not a mapping fails the load naming the server."""
+    with pytest.raises(ValueError, match="MCP server 'knowledge_graph' is invalid"):
+        AgentCatalog(
+            tool_groups={},
+            raw_agents={},
+            raw_mcp_servers={"knowledge_graph": ["discover"]},  # type: ignore[dict-item]
+        )
+
+
+def test_agent_catalog_get_mcp_server_rejects_a_resolved_tool_that_is_not_a_name():
+    """The tool lists resolve against the config, so get_mcp_server() validates them."""
+
+    class Config:
+        enabled = True
+
     catalog = AgentCatalog(
         tool_groups={},
         raw_agents={},
         raw_mcp_servers={
-            "knowledge_graph": {
-                "resources": [{"uri": "test://project", "descriptions": "Project"}],
-            },
+            "knowledge_graph": {"tools": [{"tool": 42, "when": "enabled"}]},
         },
     )
 
-    with pytest.raises(ValidationError, match="descriptions"):
-        catalog.get_mcp_server("knowledge_graph")
+    with pytest.raises(ValueError, match="MCP server 'knowledge_graph' has an invalid 'tools.0'"):
+        catalog.get_mcp_server("knowledge_graph", config=Config())
 
 
 def test_agent_catalog_get_mcp_server_ignores_a_late_edit_to_the_callers_block():
