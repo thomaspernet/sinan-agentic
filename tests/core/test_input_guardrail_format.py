@@ -37,11 +37,13 @@ from sinan_agentic_core.registry.guardrail_registry import (
     GuardrailCategory,
     GuardrailDefinition,
     GuardrailRegistry,
+    get_guardrail_registry,
     register_guardrail,
 )
 from sinan_agentic_core.registry.tool_registry import ToolRegistry
 from sinan_agentic_core.services.chat import chat, chat_streamed, chat_with_hooks
 from tests.conftest import docstring_example, scripted_run
+from tests.examples.conftest import isolate_registries
 
 GUARDED_AGENT = "guarded"
 PARENT_AGENT = "assistant"
@@ -226,12 +228,10 @@ class TestTheDocstringExample:
     @pytest.fixture
     def agent(self, monkeypatch) -> Agent:
         """An agent guarded by the example, executed exactly as it is published."""
-        registry = GuardrailRegistry()
-        monkeypatch.setattr(
-            "sinan_agentic_core.registry.guardrail_registry._global_registry", registry
-        )
+        isolate_registries(monkeypatch)
         exec(docstring_example(register_guardrail, "Usage:"), {})
 
+        registry = get_guardrail_registry()
         guardrails = registry.resolve(registry.list_names()).input_guardrails
         assert len(guardrails) == 1
         return Agent(name=GUARDED_AGENT, model=ScriptedModel([ANSWER]), input_guardrails=guardrails)
