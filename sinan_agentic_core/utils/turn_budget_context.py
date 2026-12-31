@@ -19,7 +19,9 @@ As a result:
   neither shows that run's budget nor takes it away, even when several overlap.
 
 The same scopes tell a capability that tracks something else about its run when
-a sub-agent is at work instead (see :func:`is_sub_agent_at_work`).
+a sub-agent is at work instead (see :func:`is_sub_agent_at_work`). They also tell
+the filter that delivers a run's capabilities when it serves a sub-agent of that
+run (see :func:`is_steered_by_its_parent`).
 
 The context itself holds the budget of the outermost run, which is what stays
 readable once that run has ended.
@@ -30,7 +32,7 @@ The functions operate on the raw (unwrapped) run context. Callers holding a
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -130,6 +132,16 @@ def is_sub_agent_at_work(context: Any) -> bool:
 def is_hidden_from_sub_agent(context: Any, budget: TurnBudget) -> bool:
     """Whether a sub-agent is at work on *context* and *budget* is not its own."""
     return is_sub_agent_at_work(context) and get_turn_budget(context) is not budget
+
+
+def is_steered_by_its_parent(context: Any, capabilities: Iterable[object]) -> bool:
+    """Whether a sub-agent is at work on *context* and *capabilities* are its parent's.
+
+    A budget of its own is the one capability a sub-agent is steered with, so
+    *capabilities* without it came with the run config of its parent.
+    """
+    budget = get_turn_budget(context)
+    return is_sub_agent_at_work(context) and all(cap is not budget for cap in capabilities)
 
 
 def set_turn_budget(context: Any, budget: TurnBudget) -> None:
