@@ -276,6 +276,9 @@ def register_guardrail(
     Tool-input guardrails run before the tool executes, so a rejected call
     never reaches the tool or a human approver:
 
+        from agents import tool_input_guardrail
+        from sinan_agentic_core import GuardrailCategory, register_guardrail
+
         @register_guardrail(
             name="block_destructive_cypher",
             description="Reject write clauses in read-only queries",
