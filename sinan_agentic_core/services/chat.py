@@ -92,6 +92,7 @@ from ..core.tool_call_events import tool_call_name, tool_call_stream_events
 from ..core.usage import aggregate_usage
 from ..registry.agent_factory import create_agent_from_registry
 from ..session import AgentSession
+from ..utils.turn_budget_context import turn_budget_scope
 from .hooks import StreamingRunHooks
 
 logger = logging.getLogger(__name__)
@@ -188,26 +189,28 @@ async def chat(
     if session is None:
         raise ValueError("'session' is required")
     try:
-        resolved = _resolve_agent(
-            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
-        )
+        with turn_budget_scope(context):
+            resolved = _resolve_agent(
+                agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+            )
 
-        await session.add_items([{"role": "user", "content": message}])
-        history = await session.get_items()
+            await session.add_items([{"role": "user", "content": message}])
+            history = await session.get_items()
 
-        run_kwargs: dict[str, Any] = {"starting_agent": resolved, "input": history}
-        if context is not None:
-            run_kwargs["context"] = context
+            run_kwargs: dict[str, Any] = {"starting_agent": resolved, "input": history}
+            if context is not None:
+                run_kwargs["context"] = context
 
-        run_config = build_run_config(resolved)
-        if run_config is not None:
-            run_kwargs["run_config"] = run_config
+            run_config = build_run_config(resolved)
+            if run_config is not None:
+                run_kwargs["run_config"] = run_config
 
-        error_handlers = build_error_handlers(resolved)
-        if error_handlers is not None:
-            run_kwargs["error_handlers"] = error_handlers
+            error_handlers = build_error_handlers(resolved)
+            if error_handlers is not None:
+                run_kwargs["error_handlers"] = error_handlers
 
-        result = await Runner.run(**run_kwargs)
+            result = await Runner.run(**run_kwargs)
+
         response = result.final_output
 
         await session.add_items([{"role": "assistant", "content": response}])
@@ -302,9 +305,12 @@ async def chat_with_hooks(
     try:
         yield {"event": "thinking", "data": {"message": "Analyzing your question..."}}
 
-        resolved = _resolve_agent(
-            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
-        )
+        # An unknown agent clears an earlier run's budget too, as in chat(). The run opens
+        # a scope of its own: one held across a yield would reach the code reading this.
+        with turn_budget_scope(context):
+            resolved = _resolve_agent(
+                agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+            )
         await session.add_items([{"role": "user", "content": message}])
         history = await session.get_items()
 
@@ -326,7 +332,8 @@ async def chat_with_hooks(
             if error_handlers is not None:
                 run_kwargs["error_handlers"] = error_handlers
 
-            return await Runner.run(**run_kwargs)
+            with turn_budget_scope(context):
+                return await Runner.run(**run_kwargs)
 
         task = asyncio.create_task(_run())
         # The hooks have queued every event by the time the run ends, so None comes last.
@@ -479,9 +486,11 @@ async def chat_streamed(
         raise ValueError("'session' is required")
     result: RunResultStreaming | None = None
     try:
-        resolved = _resolve_agent(
-            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
-        )
+        # An unknown agent clears an earlier run's budget too, as in chat().
+        with turn_budget_scope(context):
+            resolved = _resolve_agent(
+                agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+            )
         await session.add_items([{"role": "user", "content": message}])
         history = await session.get_items()
 
@@ -497,7 +506,10 @@ async def chat_streamed(
         if error_handlers is not None:
             run_kwargs["error_handlers"] = error_handlers
 
-        result = Runner.run_streamed(**run_kwargs)
+        # The run works in a task of its own, which inherits the scope, so the scope closes
+        # before the first event: held across a yield, it would reach the code reading this.
+        with turn_budget_scope(context):
+            result = Runner.run_streamed(**run_kwargs)
 
         partial_output = PartialOutput()
         tools_called: list[str] = []
