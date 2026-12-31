@@ -5,7 +5,7 @@ import textwrap
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import fields
-from types import UnionType
+from types import ModuleType, UnionType
 from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
 from unittest.mock import Mock, patch
 
@@ -62,12 +62,12 @@ PROVIDER_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 StatusErrorT = TypeVar("StatusErrorT", bound=APIStatusError)
 
 
-def docstring_example(function: Callable[..., Any], lead_in: str) -> str:
-    """The code published under the *lead_in* line of *function*'s docstring.
+def docstring_example(documented: Callable[..., Any] | ModuleType, lead_in: str) -> str:
+    """The code published under the *lead_in* line of *documented*'s docstring.
 
     It is the indented block below that line, up to the next line of prose.
     """
-    _, published = (inspect.getdoc(function) or "").split(f"{lead_in}\n", 1)
+    _, published = (inspect.getdoc(documented) or "").split(f"{lead_in}\n", 1)
     block: list[str] = []
     for line in published.splitlines():
         if line and not line.startswith(" "):
