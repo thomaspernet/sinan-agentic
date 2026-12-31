@@ -157,7 +157,10 @@ class BaseAgentRunner:
         """Setup context with provided data.
 
         Args:
-            **context_data: Arbitrary context data (neo4j_connector, filters, etc.)
+            **context_data: Fields of ``AgentContext``, by name. ``database_connector``
+                is required; pass ``None`` for an agent that uses no database. The
+                others, such as ``filters``, are optional, and a name that is not a
+                field raises ``TypeError``.
 
         Returns:
             Initialized AgentContext
