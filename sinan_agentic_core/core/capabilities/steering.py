@@ -22,7 +22,9 @@ stays byte-identical, and this package is not the only thing that can move it:
 a consumer's own instruction callable, another filter, or the SDK itself can
 resolve a different string on a later call. The filter remembers what the
 previous call resolved to and warns when a call differs, so instability is
-reported rather than silently paid for.
+reported rather than silently paid for. A sub-agent called as a tool may run on
+its parent's filter. Its calls are a conversation of their own, with a prefix of
+their own, so the guard leaves them out.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from agents import RunContextWrapper
 from agents.items import TResponseInputItem
 from agents.run_config import CallModelData, ModelInputData
 
+from ...utils.turn_budget_context import is_steered_by_its_parent
 from .base import Capability
 
 logger = logging.getLogger(__name__)
@@ -83,7 +86,8 @@ class CapabilitySteering:
         (``agents.run_internal.oai_conversation``, openai-agents 0.21.1).
         """
         model_data = data.model_data
-        self._warn_on_instruction_drift(model_data.instructions)
+        if not is_steered_by_its_parent(data.context, self._capabilities):
+            self._warn_on_instruction_drift(model_data.instructions)
 
         steering = self._steering_text(RunContextWrapper[Any](data.context))
         if steering is None:
