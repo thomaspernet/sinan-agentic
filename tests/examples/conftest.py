@@ -1,8 +1,8 @@
 """Shared helpers for the tests of the published examples: ``examples/``, README and docstrings.
 
-Every example registers its agents and tools when it is executed and runs them
-through ``Runner``. Which registry globals isolate an example, and how its run
-is recorded, are decided once here rather than per example test.
+Every example registers its agents, tools and guardrails when it is executed and
+runs them through ``Runner``. Which registry globals isolate an example, and how
+its run is recorded, are decided once here rather than per example test.
 """
 
 import importlib.util
@@ -14,8 +14,9 @@ import pytest
 from agents import Agent, Runner
 from agents.testing import ScriptedModel, assistant_message, function_call
 
-from sinan_agentic_core.registry import agent_registry, tool_registry
+from sinan_agentic_core.registry import agent_registry, guardrail_registry, tool_registry
 from sinan_agentic_core.registry.agent_registry import AgentRegistry
+from sinan_agentic_core.registry.guardrail_registry import GuardrailRegistry
 from sinan_agentic_core.registry.tool_registry import ToolRegistry
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +29,7 @@ def isolate_registries(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give the test fresh registries, so what an example registers stays in the test."""
     monkeypatch.setattr(agent_registry, "_global_agent_registry", AgentRegistry())
     monkeypatch.setattr(tool_registry, "_global_registry", ToolRegistry())
+    monkeypatch.setattr(guardrail_registry, "_global_registry", GuardrailRegistry())
 
 
 def load_example(name: str, monkeypatch: pytest.MonkeyPatch) -> ModuleType:

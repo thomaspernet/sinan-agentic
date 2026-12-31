@@ -287,6 +287,9 @@ def register_guardrail(
     Tool-input guardrails run before the tool executes, so a rejected call
     never reaches the tool or a human approver:
 
+        from agents import ToolGuardrailFunctionOutput, tool_input_guardrail
+        from sinan_agentic_core import GuardrailCategory, register_guardrail
+
         @register_guardrail(
             name="block_destructive_cypher",
             description="Reject write clauses in read-only queries",
@@ -294,7 +297,11 @@ def register_guardrail(
         )
         @tool_input_guardrail
         def block_destructive_cypher(data):
-            ...
+            if "DELETE" in data.context.tool_arguments.upper():
+                return ToolGuardrailFunctionOutput.reject_content(
+                    message="Destructive Cypher is not allowed. Use a read-only MATCH query.",
+                )
+            return ToolGuardrailFunctionOutput.allow()
 
     Raises:
         ValueError: If *category* is not a known :class:`GuardrailCategory`.
