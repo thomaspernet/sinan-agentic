@@ -15,6 +15,11 @@ from sinan_agentic_core.core.capabilities.steering import (
     CapabilitySteering,
     build_capability_steering,
 )
+from sinan_agentic_core.core.turn_budget import TurnBudget
+from sinan_agentic_core.utils.turn_budget_context import (
+    sub_agent_turn_budget_scope,
+    turn_budget_scope,
+)
 from tests.conftest import drive_model_input_filter
 
 
@@ -217,3 +222,56 @@ class TestTheDriftGuard:
             drive_model_input_filter(build_capability_steering(caps), instructions="run two")
 
         assert caplog.records == []
+
+    def test_a_sub_agent_on_its_parent_s_filter_is_neither_compared_nor_remembered(self, caplog):
+        """The parent's last instructions are the ones its next call is read against."""
+        steering = CapabilitySteering([Speaking("steer")])
+
+        with caplog.at_level(logging.WARNING):
+            drive_model_input_filter(steering, instructions="lead")
+            with sub_agent_turn_budget_scope(None, None):
+                drive_model_input_filter(steering, instructions="helper")
+            drive_model_input_filter(steering, instructions="lead")
+            assert caplog.records == []
+
+            drive_model_input_filter(steering, instructions="lead, changed")
+
+        assert len(caplog.records) == 1
+        assert "previous: 4 chars" in caplog.records[0].getMessage()
+
+    def test_a_sub_agent_on_its_parent_s_filter_still_receives_the_fragment(self):
+        steering = CapabilitySteering([Speaking("steer")])
+
+        with sub_agent_turn_budget_scope(None, None):
+            steered = drive_model_input_filter(steering)
+
+        assert steered.input[-1]["content"] == "steer"
+
+    def test_a_sub_agent_with_a_filter_of_its_own_is_still_guarded(self, caplog):
+        """Its own sub-agent, in turn, runs on that filter without being compared."""
+        budget = TurnBudget(default_turns=3)
+        steering = CapabilitySteering([budget])
+
+        with caplog.at_level(logging.WARNING), sub_agent_turn_budget_scope(None, budget):
+            drive_model_input_filter(steering, instructions="helper")
+            with sub_agent_turn_budget_scope(None, None):
+                drive_model_input_filter(steering, instructions="helper of the helper")
+            drive_model_input_filter(steering, instructions="helper")
+            assert caplog.records == []
+
+            drive_model_input_filter(steering, instructions="helper, changed")
+
+        assert len(caplog.records) == 1
+
+    def test_a_run_started_inside_a_sub_agent_is_still_guarded(self, caplog):
+        steering = CapabilitySteering([Speaking("steer")])
+
+        with (
+            caplog.at_level(logging.WARNING),
+            sub_agent_turn_budget_scope(None, None),
+            turn_budget_scope(None),
+        ):
+            drive_model_input_filter(steering, instructions="first")
+            drive_model_input_filter(steering, instructions="second")
+
+        assert len(caplog.records) == 1

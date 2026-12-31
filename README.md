@@ -1053,7 +1053,7 @@ A registered agent named in another agent's `tools` is wrapped with `as_tool()` 
 3. Cap the call at `as_tool_max_turns`, or at `as_tool_turn_budget.absolute_max` when a budget is declared
 4. Run the sub-agent on its own run config when it declares input guardrails, tool-input guardrails or `tool_output_trim`, so they apply inside the call. That config replaces the parent run's rather than adding to it: if you drive `Runner` with a `RunConfig` of your own, a setting such as its `model_provider` does not reach that sub-agent
 
-The runner also runs a declared `as_tool_turn_budget` — the sub-agent's own hooks and steering (see [Turn budget for sub-agents](#turn-budget-for-sub-agents-agent-as-tool)). The budget is a per-run capability, so an agent built by `create_agent_from_registry()` keeps only its hard ceiling.
+The runner also runs a declared `as_tool_turn_budget` — the sub-agent's own hooks and steering (see [Turn budget for sub-agents](#turn-budget-for-sub-agents-agent-as-tool)). The budget is a per-run capability, so a sub-agent built by `create_agent_from_registry()` keeps only its hard ceiling. It is shown no budget, even when you run its parent with one.
 
 No manual wiring needed - just set `as_tool_parameters` on your `AgentDefinition`.
 
@@ -1201,6 +1201,8 @@ After repeated identical failures:
   Error was: "Connection timeout"
   Move on to your next task, try a completely different approach, or return your partial results.
 ```
+
+Only the agent whose calls failed is told this. A [sub-agent it calls as a tool](#structured-agent-as-tool) is not, even when it has the same tool.
 
 ### YAML configuration
 

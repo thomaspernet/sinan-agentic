@@ -13,7 +13,6 @@ from typing import Any
 
 from agents import (
     Agent,
-    FunctionTool,
     ItemHelpers,
     ModelBehaviorError,
     ModelSettings,
@@ -25,7 +24,6 @@ from agents import (
     Runner,
 )
 from agents.items import TResponseInputItem
-from agents.tool_context import ToolContext
 from openai.types.responses import ResponseTextDeltaEvent
 
 from ..llm import resolve_openai_client
@@ -40,7 +38,11 @@ from ..registry.guardrail_registry import (
     attach_tool_input_guardrails,
 )
 from ..registry.hosted_tools import resolve_hosted_tools
-from ..registry.sub_agent_tools import resolve_agent_tools, sub_agent_tool_kwargs
+from ..registry.sub_agent_tools import (
+    call_on_own_turn_budget,
+    resolve_agent_tools,
+    sub_agent_tool_kwargs,
+)
 from ..session import AgentSession, ConversationHistory
 from ..utils.turn_budget_context import (
     set_turn_budget,
@@ -1065,7 +1067,7 @@ class BaseAgentRunner:
             # the moment the SDK exposes it.
 
             sub_agent_tool = tool_agent.as_tool(**as_tool_kwargs)
-            _call_on_own_turn_budget(sub_agent_tool, budget)
+            call_on_own_turn_budget(sub_agent_tool, budget)
             agent_tools.append(sub_agent_tool)
 
         return agent_tools
@@ -1400,19 +1402,6 @@ class _CollectingSessionWrapper:
 # ------------------------------------------------------------------ #
 # Module-level helpers
 # ------------------------------------------------------------------ #
-
-
-def _call_on_own_turn_budget(tool: FunctionTool, budget: TurnBudget | None) -> None:
-    """Have each call of a sub-agent's *tool* see *budget*, or none, not its parent's."""
-    invoke = tool.on_invoke_tool
-
-    # The SDK reads this annotation to decide which context it passes: typed as a plain
-    # RunContextWrapper, the sub-agent's run would lose the tool call it answers.
-    async def invoke_on_own_budget(ctx: ToolContext[Any], arguments: str) -> Any:
-        with sub_agent_turn_budget_scope(ctx.context, budget):
-            return await invoke(ctx, arguments)
-
-    tool.on_invoke_tool = invoke_on_own_budget
 
 
 class _CompositeHooks(RunHooks):

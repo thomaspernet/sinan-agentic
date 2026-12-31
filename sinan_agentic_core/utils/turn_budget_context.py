@@ -8,13 +8,20 @@ where a budget is stored is known here and nowhere else.
 A budget belongs to one run, while a context can serve several. The runner,
 ``chat()``, ``chat_with_hooks()`` and ``chat_streamed()`` open a
 :func:`turn_budget_scope` for each run they start, and inside it these accessors
-answer for that run alone. A sub-agent the runner wraps as a tool is built and
-called inside a :func:`sub_agent_turn_budget_scope`, which does the same for it.
+answer for that run alone. A sub-agent wrapped as a tool, by the runner or by
+``create_agent_from_registry()``, is called inside a
+:func:`sub_agent_turn_budget_scope`, which does the same for it. The runner also
+builds it inside one, because that is when it writes the instructions.
 As a result:
 
 - A run following another on the same context starts with no budget.
 - A run started from a tool of another run, or a sub-agent called as a tool,
   neither shows that run's budget nor takes it away, even when several overlap.
+
+The same scopes tell a capability that tracks something else about its run when
+a sub-agent is at work instead (see :func:`is_sub_agent_at_work`). They also tell
+the filter that delivers a run's capabilities when it serves a sub-agent of that
+run (see :func:`is_steered_by_its_parent`).
 
 The context itself holds the budget of the outermost run, which is what stays
 readable once that run has ended.
@@ -25,7 +32,7 @@ The functions operate on the raw (unwrapped) run context. Callers holding a
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -111,14 +118,30 @@ def sub_agent_turn_budget_scope(context: Any, budget: TurnBudget | None) -> Iter
         yield
 
 
-def is_hidden_from_sub_agent(context: Any, budget: TurnBudget) -> bool:
-    """Whether a sub-agent is at work on *context* and *budget* is not its own.
+def is_sub_agent_at_work(context: Any) -> bool:
+    """Whether the caller is part of a sub-agent called as a tool on *context*.
 
     A sub-agent without a run config runs on its parent's, whose steering would
-    otherwise report the parent's *budget* to it.
+    otherwise report the parent's run to it. A run that a tool of the sub-agent
+    starts is not the sub-agent's, so the answer is False inside it.
     """
     scope = _scope_on(context)
-    return scope is not None and scope.sub_agent and scope.budget is not budget
+    return scope is not None and scope.sub_agent
+
+
+def is_hidden_from_sub_agent(context: Any, budget: TurnBudget) -> bool:
+    """Whether a sub-agent is at work on *context* and *budget* is not its own."""
+    return is_sub_agent_at_work(context) and get_turn_budget(context) is not budget
+
+
+def is_steered_by_its_parent(context: Any, capabilities: Iterable[object]) -> bool:
+    """Whether a sub-agent is at work on *context* and *capabilities* are its parent's.
+
+    A budget of its own is the one capability a sub-agent is steered with, so
+    *capabilities* without it came with the run config of its parent.
+    """
+    budget = get_turn_budget(context)
+    return is_sub_agent_at_work(context) and all(cap is not budget for cap in capabilities)
 
 
 def set_turn_budget(context: Any, budget: TurnBudget) -> None:

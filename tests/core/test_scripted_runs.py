@@ -15,6 +15,8 @@ actually sent, not from a captured kwarg.
 
 import asyncio
 import json
+import logging
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -37,10 +39,12 @@ from pydantic import BaseModel
 from sinan_agentic_core.core.base_runner import BaseAgentRunner
 from sinan_agentic_core.core.capabilities.steering import STEERING_ITEM_ROLE
 from sinan_agentic_core.core.model_retry import ModelRetryConfig
+from sinan_agentic_core.core.run_config import build_run_config
 from sinan_agentic_core.core.tool_error_recovery import ToolErrorRecovery
 from sinan_agentic_core.core.turn_budget import TurnBudget
 from sinan_agentic_core.core.usage import completion_usage_record
 from sinan_agentic_core.instructions import InstructionBuilder
+from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
 from sinan_agentic_core.registry.agent_registry import AgentDefinition, AgentRegistry
 from sinan_agentic_core.registry.guardrail_registry import GuardrailRegistry
 from sinan_agentic_core.registry.tool_registry import ToolDefinition, ToolRegistry
@@ -99,6 +103,18 @@ async def _rescued_run(runner, context, session):
             max_turns=1,
             input_text="weather?",
         )
+
+
+def _give_tool(runner, body):
+    """Replace the ``weather`` tool with one that runs *body* in the middle of a run."""
+
+    @function_tool
+    async def delegate() -> str:
+        """Hand part of the work over."""
+        await body()
+        return "delegated"
+
+    runner.tool_map["weather"] = delegate
 
 
 class BudgetAwareBuilder(InstructionBuilder):
@@ -738,18 +754,6 @@ class TestARunShowsNoBudgetButItsOwn:
         return context
 
     @staticmethod
-    def _give_tool(runner, body):
-        """Have the assistant's first tool run *body* in the middle of its run."""
-
-        @function_tool
-        async def delegate() -> str:
-            """Hand part of the work over."""
-            await body()
-            return "delegated"
-
-        runner.tool_map["weather"] = delegate
-
-    @staticmethod
     async def _nested_instructions(outer, context, **kwargs):
         """Run the budget-aware agent as a tool would, and return what it was told."""
         inner = BaseAgentRunner()
@@ -891,7 +895,7 @@ class TestARunShowsNoBudgetButItsOwn:
             )
             after.append(get_turn_budget(context))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -918,7 +922,7 @@ class TestARunShowsNoBudgetButItsOwn:
             told.extend(await self._chat_instructions(answer, context))
             after.append(get_turn_budget(context))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -950,7 +954,7 @@ class TestARunShowsNoBudgetButItsOwn:
             ):
                 between.append((event["event"], get_turn_budget(context)))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -972,7 +976,7 @@ class TestARunShowsNoBudgetButItsOwn:
             await self._nested_instructions(runner, context, turn_budget=TurnBudget())
             after.append(get_turn_budget(context))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -989,7 +993,7 @@ class TestARunShowsNoBudgetButItsOwn:
         async def delegate():
             set_turn_budget(context, replacement)
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -1120,3 +1124,279 @@ class TestASubAgentShowsNoBudgetButItsOwn:
         self._assert_helper_kept_to_its_own(model, helper_budget)
         assert lead_budget.extensions_used == 0
         assert get_turn_budget(context) is lead_budget
+
+    async def test_a_factory_built_parent_keeps_its_budget_to_itself(
+        self, runner, context, helper_budget
+    ):
+        """A sub-agent built there runs no soft budget, so it is told of none at all."""
+        lead_budget = TurnBudget(default_turns=9)
+        set_turn_budget(context, lead_budget)
+        with patch(
+            "sinan_agentic_core.registry.agent_factory.get_agent_registry",
+            return_value=runner.agent_registry,
+        ):
+            lead = create_agent_from_registry("lead")
+        model = ScriptedModel(self._script(None, None))
+
+        await Runner.run(
+            lead,
+            "go",
+            context=context,
+            run_config=replace(build_run_config(lead, [lead_budget]), model=model),
+        )
+
+        model.assert_complete()
+        self._assert_helper_kept_to_its_own(model, None)
+        assert "9 turns" in _steering_text(model.last_call)
+        assert get_turn_budget(context) is lead_budget
+
+
+class TestASubAgentReadsNoRecoveryAdviceOfItsParent:
+    """A sub-agent with no run config of its own runs on its parent's.
+
+    That config carries the parent's recovery advice, which would order the
+    sub-agent away from a tool it has never called.
+    """
+
+    STOP = "STOP: failing_lookup has failed 3 times"
+
+    @pytest.fixture
+    def runner(self, runner):
+        """A runner whose ``lead`` calls ``helper``, both holding the failing tool."""
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="helper",
+                description="takes a part of the work",
+                instructions=PERSONA,
+                tools=["failing_lookup", "weather"],
+            )
+        )
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="lead",
+                description="hands part of the work over",
+                instructions="You lead the work.",
+                tools=["failing_lookup", "helper"],
+            )
+        )
+        return runner
+
+    @staticmethod
+    def _failures(count):
+        """The model calls of an agent retrying the failing tool with the same arguments."""
+        return [
+            [function_call("failing_lookup", {"city": "Paris"}, call_id=f"{FAILING_CALL_ID}-{n}")]
+            for n in range(count)
+        ]
+
+    @pytest.mark.parametrize("mode", EXECUTE_MODES)
+    async def test_only_the_parent_reads_the_advice_on_its_failures(
+        self, runner, context, session, mode
+    ):
+        with scripted_run(
+            runner,
+            *self._failures(3),
+            [function_call("helper", {"input": "part"}, call_id="call-helper")],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        ) as model:
+            await runner.execute(
+                "lead", context, session, input_text="go", error_recovery=True, **mode
+            )
+
+        before, helper, after = model.calls[3:]
+        assert helper.system_instructions == PERSONA
+        assert _steering_text(helper) == ""
+        assert self.STOP in _steering_text(before)
+        assert self.STOP in _steering_text(after)
+
+    async def test_a_run_started_by_the_sub_agents_tool_reads_its_own_advice(
+        self, runner, context, session
+    ):
+        """That run is not a sub-agent call, although it starts inside one."""
+        inner = BaseAgentRunner()
+        inner.agent_registry = runner.agent_registry
+        inner.tool_map = runner.tool_map
+        told: list[str] = []
+
+        async def delegate():
+            with scripted_run(
+                inner, *self._failures(1), [assistant_message("Inner answer.")]
+            ) as model:
+                await inner.execute(
+                    "assistant",
+                    context,
+                    AgentSession("inner"),
+                    input_text="part",
+                    error_recovery=True,
+                )
+            told.extend(_steering_text(call) for call in model.calls)
+
+        _give_tool(runner, delegate)
+        with scripted_run(
+            runner,
+            *self._failures(3),
+            [function_call("helper", {"input": "part"}, call_id="call-helper")],
+            [function_call("delegate", {}, call_id="call-delegate")],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        ) as model:
+            await runner.execute("lead", context, session, input_text="go", error_recovery=True)
+
+        assert told[0] == ""
+        assert "Tool Error Recovery" in told[1]
+        assert "STOP" not in told[1]
+        assert [_steering_text(call) for call in model.calls[4:6]] == ["", ""]
+        assert self.STOP in _steering_text(model.last_call)
+
+
+class TestTheLostCacheWarningReadsOneAgentsRun:
+    """A sub-agent with no run config of its own runs on its parent's.
+
+    That config carries the guard that reports a changed prompt, so the guard sees
+    the calls of both agents, whose prompts always differ.
+    """
+
+    HELPER_CALL = function_call("helper", {"input": "part"}, call_id="call-helper")
+
+    @pytest.fixture
+    def warnings(self, caplog):
+        """The lost-cache warnings logged so far, read when called."""
+        caplog.set_level(logging.WARNING)
+        return lambda: [
+            record.getMessage()
+            for record in caplog.records
+            if "changed between two model calls" in record.getMessage()
+        ]
+
+    @staticmethod
+    def _register(runner, name, instructions, **declared):
+        runner.agent_registry.register(
+            AgentDefinition(name=name, description=name, instructions=instructions, **declared)
+        )
+
+    @staticmethod
+    async def _run_factory_built_lead(runner, context, *steps):
+        """Run ``lead`` as an application that builds it with the factory does."""
+        with patch(
+            "sinan_agentic_core.registry.agent_factory.get_agent_registry",
+            return_value=runner.agent_registry,
+        ):
+            lead = create_agent_from_registry("lead")
+        model = ScriptedModel(steps)
+        run_config = build_run_config(lead, [TurnBudget(default_turns=9)])
+
+        await Runner.run(lead, "go", context=context, run_config=replace(run_config, model=model))
+
+        model.assert_complete()
+        return model
+
+    @pytest.mark.parametrize("mode", EXECUTE_MODES)
+    async def test_calling_a_sub_agent_logs_nothing(self, runner, context, session, warnings, mode):
+        self._register(runner, "helper", PERSONA)
+        self._register(runner, "lead", "You lead the work.", tools=["helper"])
+
+        with scripted_run(
+            runner,
+            [self.HELPER_CALL],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        ) as model:
+            await runner.execute(
+                "lead",
+                context,
+                session,
+                input_text="go",
+                turn_budget=TurnBudget(default_turns=9),
+                **mode,
+            )
+
+        assert model.calls[1].system_instructions == PERSONA
+        assert warnings() == []
+
+    async def test_a_factory_built_parent_calling_a_sub_agent_logs_nothing(
+        self, runner, context, warnings
+    ):
+        self._register(runner, "helper", PERSONA)
+        self._register(runner, "lead", "You lead the work.", tools=["helper"])
+
+        model = await self._run_factory_built_lead(
+            runner,
+            context,
+            [self.HELPER_CALL],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        )
+
+        assert model.calls[1].system_instructions == PERSONA
+        assert warnings() == []
+
+    async def test_a_parent_whose_own_instructions_change_around_the_call_is_reported(
+        self, runner, context, warnings
+    ):
+        prompts = iter(["Lead.", "Lead the work."])
+        self._register(runner, "helper", PERSONA)
+        self._register(runner, "lead", lambda ctx, agent_def: next(prompts), tools=["helper"])
+
+        await self._run_factory_built_lead(
+            runner,
+            context,
+            [self.HELPER_CALL],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        )
+
+        (warning,) = warnings()
+        assert "previous: 5 chars, current: 14 chars" in warning
+
+    async def test_a_handoff_is_reported(self, runner, context, session, warnings):
+        """The agent that takes over continues the run, and does lose its cached prefix."""
+        self._register(runner, "helper", PERSONA)
+        self._register(runner, "lead", "You lead the work.", handoffs=["helper"])
+
+        with scripted_run(
+            runner,
+            [function_call("transfer_to_helper", {}, call_id="call-handoff")],
+            [assistant_message("All done.")],
+        ):
+            await runner.execute(
+                "lead",
+                context,
+                session,
+                input_text="go",
+                turn_budget=TurnBudget(default_turns=9),
+            )
+
+        assert len(warnings()) == 1
+
+    async def test_a_handoff_inside_a_sub_agent_with_a_budget_is_reported(
+        self, runner, context, session, warnings
+    ):
+        """That sub-agent has a guard of its own, which reads its run and no other."""
+        self._register(runner, "specialist", PERSONA)
+        self._register(
+            runner,
+            "helper",
+            "You help.",
+            handoffs=["specialist"],
+            as_tool_turn_budget=TurnBudget(default_turns=3),
+        )
+        self._register(runner, "lead", "You lead the work.", tools=["helper"])
+
+        with scripted_run(
+            runner,
+            [self.HELPER_CALL],
+            [function_call("transfer_to_specialist", {}, call_id="call-handoff")],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        ):
+            await runner.execute(
+                "lead",
+                context,
+                session,
+                input_text="go",
+                turn_budget=TurnBudget(default_turns=9),
+            )
+
+        (warning,) = warnings()
+        assert f"previous: {len('You help.')} chars, current: {len(PERSONA)} chars" in warning
