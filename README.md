@@ -1594,6 +1594,7 @@ Sub-agents running via `.as_tool()` can have their own independent turn budget. 
 ```yaml
 agents:
   writer_agent:
+    description: "Execute write operations on the database."
     model: gpt-4o-mini
     max_turns: 10
     turn_budget:
