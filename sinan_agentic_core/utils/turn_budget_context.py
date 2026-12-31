@@ -8,11 +8,13 @@ where a budget is stored is known here and nowhere else.
 A budget belongs to one run, while a context can serve several. The runner,
 ``chat()``, ``chat_with_hooks()`` and ``chat_streamed()`` open a
 :func:`turn_budget_scope` for each run they start, and inside it these accessors
-answer for that run alone:
+answer for that run alone. A sub-agent the runner wraps as a tool is built and
+called inside a :func:`sub_agent_turn_budget_scope`, which does the same for it.
+As a result:
 
 - A run following another on the same context starts with no budget.
-- A run started from a tool of another run neither shows that run's budget nor
-  takes it away, even when several such runs overlap.
+- A run started from a tool of another run, or a sub-agent called as a tool,
+  neither shows that run's budget nor takes it away, even when several overlap.
 
 The context itself holds the budget of the outermost run, which is what stays
 readable once that run has ended.
@@ -39,13 +41,16 @@ _TURN_BUDGET_ATTR = "turn_budget"
 class _RunScope:
     """The budget of one run in progress, and the run it was started from.
 
-    ``nested`` is True when a run further out works on the same context.
+    ``nested`` is True when a run further out works on the same context, so the
+    budget the context holds is not this run's. ``sub_agent`` is True for the run
+    of a sub-agent called as a tool, which may work on its parent's run config.
     """
 
     context: Any
     outer: _RunScope | None
     nested: bool
     budget: TurnBudget | None = None
+    sub_agent: bool = False
 
 
 # A context variable rather than a field on the run context: the SDK runs each
@@ -63,6 +68,16 @@ def _scope_on(context: Any) -> _RunScope | None:
 
 
 @contextmanager
+def _entered(scope: _RunScope) -> Iterator[None]:
+    """Make *scope* the innermost run in progress inside the block."""
+    token = _current_scope.set(scope)
+    try:
+        yield
+    finally:
+        _current_scope.reset(token)
+
+
+@contextmanager
 def turn_budget_scope(context: Any) -> Iterator[None]:
     """Give the run started inside the block a turn budget of its own, unset at first.
 
@@ -77,11 +92,33 @@ def turn_budget_scope(context: Any) -> Iterator[None]:
     if not nested and get_turn_budget(context) is not None:
         setattr(context, _TURN_BUDGET_ATTR, None)
 
-    token = _current_scope.set(_RunScope(context, outer=_current_scope.get(), nested=nested))
-    try:
+    with _entered(_RunScope(context, outer=_current_scope.get(), nested=nested)):
         yield
-    finally:
-        _current_scope.reset(token)
+
+
+@contextmanager
+def sub_agent_turn_budget_scope(context: Any, budget: TurnBudget | None) -> Iterator[None]:
+    """Give the sub-agent built or called inside the block *budget*, or none.
+
+    A sub-agent always works for a parent, even one the application builds or
+    runs itself, for which no scope is open. So this never clears or replaces
+    the budget the context holds, as an outermost :func:`turn_budget_scope` does.
+    """
+    scope = _RunScope(
+        context, outer=_current_scope.get(), nested=True, budget=budget, sub_agent=True
+    )
+    with _entered(scope):
+        yield
+
+
+def is_hidden_from_sub_agent(context: Any, budget: TurnBudget) -> bool:
+    """Whether a sub-agent is at work on *context* and *budget* is not its own.
+
+    A sub-agent without a run config runs on its parent's, whose steering would
+    otherwise report the parent's *budget* to it.
+    """
+    scope = _scope_on(context)
+    return scope is not None and scope.sub_agent and scope.budget is not budget
 
 
 def set_turn_budget(context: Any, budget: TurnBudget) -> None:

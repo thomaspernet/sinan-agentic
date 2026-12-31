@@ -1711,12 +1711,13 @@ register_agent(AgentDefinition(
 
 When `as_tool_turn_budget` is set, `_build_tools()` automatically:
 1. Resets the budget for each parent agent creation
-2. Steers the sub-agent's own model calls with its budget status, through the run config `.as_tool(run_config=...)` receives
-3. Adds the `request_extension` tool to the sub-agent
-4. Passes the sub-agent's hooks to `.as_tool(hooks=...)` for turn tracking
-5. Sets `max_turns` to `budget.absolute_max` (overrides `as_tool_max_turns`)
+2. Makes it the budget `get_turn_budget(context)` returns while the sub-agent is built and each time it is called, so its instructions describe its own turns
+3. Steers the sub-agent's own model calls with its budget status, through the run config `.as_tool(run_config=...)` receives
+4. Adds the `request_extension` tool to the sub-agent, which extends the sub-agent's budget and never its parent's
+5. Passes the sub-agent's hooks to `.as_tool(hooks=...)` for turn tracking
+6. Sets `max_turns` to `budget.absolute_max` (overrides `as_tool_max_turns`)
 
-If `as_tool_turn_budget` is not set, the runner falls back to `as_tool_max_turns` (plain hard cap).
+If `as_tool_turn_budget` is not set, the runner falls back to `as_tool_max_turns` (plain hard cap), and the sub-agent is shown no budget, even when its parent has one. Either way, the parent keeps its own.
 
 ### Configuration reference
 

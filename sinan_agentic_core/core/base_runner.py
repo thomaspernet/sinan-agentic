@@ -13,6 +13,7 @@ from typing import Any
 
 from agents import (
     Agent,
+    FunctionTool,
     ItemHelpers,
     ModelBehaviorError,
     ModelSettings,
@@ -24,6 +25,7 @@ from agents import (
     Runner,
 )
 from agents.items import TResponseInputItem
+from agents.tool_context import ToolContext
 from openai.types.responses import ResponseTextDeltaEvent
 
 from ..llm import resolve_openai_client
@@ -40,7 +42,11 @@ from ..registry.guardrail_registry import (
 from ..registry.hosted_tools import resolve_hosted_tools
 from ..registry.sub_agent_tools import resolve_agent_tools, sub_agent_tool_kwargs
 from ..session import AgentSession, ConversationHistory
-from ..utils.turn_budget_context import set_turn_budget, turn_budget_scope
+from ..utils.turn_budget_context import (
+    set_turn_budget,
+    sub_agent_turn_budget_scope,
+    turn_budget_scope,
+)
 from .capabilities import Capability
 from .code_interpreter import request_code_interpreter_outputs
 from .live_input import PartialOutput, settle_live_input
@@ -1024,20 +1030,24 @@ class BaseAgentRunner:
                 agent_tools.append(entry)
                 continue
 
-            tool_agent = await self.create_agent(
-                agent_name=entry.name,
-                context=context,
-                prompt_cache_key=prompt_cache_key,
-            )
+            # Building the sub-agent writes its instructions, which describe its
+            # budget: reset first, or they count turns spent under an earlier parent.
+            budget = entry.as_tool_turn_budget
+            if budget:
+                budget.reset()
+            with sub_agent_turn_budget_scope(context, budget):
+                tool_agent = await self.create_agent(
+                    agent_name=entry.name,
+                    context=context,
+                    prompt_cache_key=prompt_cache_key,
+                )
             as_tool_kwargs = sub_agent_tool_kwargs(entry)
 
             # The sub-agent's capabilities steer its model calls through its run
             # config, so they are assembled before the config that carries them.
             # The budget's hard ceiling is already the tool's ``max_turns``.
             sub_caps: list[Capability] = []
-            budget = entry.as_tool_turn_budget
             if budget:
-                budget.reset()
                 sub_caps.append(budget)
                 tool_agent.tools.append(request_extension_tool)
                 as_tool_kwargs["hooks"] = _CompositeHooks(sub_caps)
@@ -1051,7 +1061,9 @@ class BaseAgentRunner:
             # sub-agent's invalid structured output still raises. Wire it
             # the moment the SDK exposes it.
 
-            agent_tools.append(tool_agent.as_tool(**as_tool_kwargs))
+            sub_agent_tool = tool_agent.as_tool(**as_tool_kwargs)
+            _call_on_own_turn_budget(sub_agent_tool, budget)
+            agent_tools.append(sub_agent_tool)
 
         return agent_tools
 
@@ -1385,6 +1397,19 @@ class _CollectingSessionWrapper:
 # ------------------------------------------------------------------ #
 # Module-level helpers
 # ------------------------------------------------------------------ #
+
+
+def _call_on_own_turn_budget(tool: FunctionTool, budget: TurnBudget | None) -> None:
+    """Have each call of a sub-agent's *tool* see *budget*, or none, not its parent's."""
+    invoke = tool.on_invoke_tool
+
+    # The SDK reads this annotation to decide which context it passes: typed as a plain
+    # RunContextWrapper, the sub-agent's run would lose the tool call it answers.
+    async def invoke_on_own_budget(ctx: ToolContext[Any], arguments: str) -> Any:
+        with sub_agent_turn_budget_scope(ctx.context, budget):
+            return await invoke(ctx, arguments)
+
+    tool.on_invoke_tool = invoke_on_own_budget
 
 
 class _CompositeHooks(RunHooks):

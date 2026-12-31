@@ -23,6 +23,7 @@ from agents import (
     MaxTurnsExceeded,
     ModelBehaviorError,
     RunInputQueue,
+    Runner,
     function_tool,
 )
 from agents.testing import (
@@ -1001,3 +1002,121 @@ class TestARunShowsNoBudgetButItsOwn:
 
         assert replacement.extensions_used == 1
         assert get_turn_budget(context) is replacement
+
+
+class TestASubAgentShowsNoBudgetButItsOwn:
+    """A sub-agent called as a tool shares the context of the run that calls it.
+
+    Its instructions are written while the parent is built and its extensions
+    are asked for while the parent runs, so the parent's budget is in reach at
+    both moments.
+    """
+
+    OWN_TURNS = "You have 3 turns"
+    EXTEND = function_call("request_extension", {"reason": "more"}, call_id="call-extend")
+
+    @pytest.fixture(params=[False, True], ids=["helper_without_budget", "helper_with_budget"])
+    def helper_budget(self, request):
+        return TurnBudget(default_turns=3) if request.param else None
+
+    @pytest.fixture
+    def runner(self, runner, helper_budget):
+        """A runner whose ``lead`` calls ``helper`` as a tool."""
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="helper",
+                description="takes a part of the work",
+                instructions=BudgetAwareBuilder.callable(),
+                as_tool_turn_budget=helper_budget,
+            )
+        )
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="lead",
+                description="hands part of the work over",
+                instructions="You lead the work.",
+                tools=["helper"],
+            )
+        )
+        return runner
+
+    def _script(self, lead_budget, helper_budget):
+        """The model calls of a run where every agent with a budget extends it once."""
+        return [
+            [function_call("helper", {"input": "part"}, call_id="call-helper")],
+            *([[self.EXTEND]] if helper_budget else []),
+            [assistant_message("Part done.")],
+            *([[self.EXTEND]] if lead_budget else []),
+            [assistant_message("All done.")],
+        ]
+
+    def _assert_helper_kept_to_its_own(self, model, helper_budget):
+        """Check what the helper was told, and that its extension went to its budget.
+
+        It is told in two places: its instructions, and the steering item that
+        follows its input, which a run config inherited from the parent adds too.
+        """
+        call = model.calls[1]
+        assert call.system_instructions.startswith(PERSONA)
+        if helper_budget is None:
+            assert call.system_instructions == PERSONA
+            assert _steering_text(call) == ""
+        else:
+            assert self.OWN_TURNS in call.system_instructions
+            assert self.OWN_TURNS in _steering_text(call)
+            assert helper_budget.extensions_used == 1
+
+    @pytest.mark.parametrize("mode", EXECUTE_MODES)
+    @pytest.mark.parametrize(
+        "lead_turns", [None, 9], ids=["lead_without_budget", "lead_with_budget"]
+    )
+    async def test_each_agent_has_its_own_budget_or_none(
+        self, runner, context, session, helper_budget, lead_turns, mode
+    ):
+        lead_budget = TurnBudget(default_turns=lead_turns) if lead_turns else None
+
+        with scripted_run(runner, *self._script(lead_budget, helper_budget)) as model:
+            await runner.execute(
+                "lead", context, session, input_text="go", turn_budget=lead_budget, **mode
+            )
+
+        self._assert_helper_kept_to_its_own(model, helper_budget)
+        if lead_budget is not None:
+            assert "of 14 turns" in _steering_text(model.calls[-1])
+            assert lead_budget.extensions_used == 1
+        assert get_turn_budget(context) is lead_budget
+
+    async def test_run_agent_gives_the_sub_agent_its_own_budget(
+        self, runner, context, session, helper_budget
+    ):
+        with scripted_run(runner, *self._script(None, helper_budget)) as model:
+            await runner.run_agent("lead", session, context, "go")
+
+        self._assert_helper_kept_to_its_own(model, helper_budget)
+        assert get_turn_budget(context) is None
+
+    async def test_a_later_parent_run_describes_a_fresh_budget(
+        self, runner, context, session, helper_budget
+    ):
+        """The budget is reset before the instructions that describe it are written."""
+        for _ in range(2):
+            with scripted_run(runner, *self._script(None, helper_budget)) as model:
+                await runner.execute("lead", context, session, input_text="go")
+
+            self._assert_helper_kept_to_its_own(model, helper_budget)
+
+    async def test_a_parent_the_application_runs_itself_keeps_its_budget(
+        self, runner, context, helper_budget
+    ):
+        """No scope is open there, so the parent's budget is the one on the context."""
+        lead_budget = TurnBudget(default_turns=9)
+        set_turn_budget(context, lead_budget)
+
+        with scripted_run(runner, *self._script(None, helper_budget)) as model:
+            lead = await runner.create_agent("lead", context)
+            assert get_turn_budget(context) is lead_budget
+            await Runner.run(lead, "go", context=context)
+
+        self._assert_helper_kept_to_its_own(model, helper_budget)
+        assert lead_budget.extensions_used == 0
+        assert get_turn_budget(context) is lead_budget
