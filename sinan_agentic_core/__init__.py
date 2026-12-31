@@ -11,13 +11,14 @@ Core Components:
 - AgentOrchestrator: Workflow orchestration logic
 
 Quick Start:
+    import asyncio
+
     from sinan_agentic_core import (
-        AgentSession,
         AgentContext,
-        AgentOrchestrator,
+        AgentDefinition,
+        AgentSession,
+        BaseAgentRunner,
         register_agent,
-        register_tool,
-        AgentDefinition
     )
 
     # Define your agent
@@ -25,16 +26,20 @@ Quick Start:
         name="my_agent",
         description="Does something",
         instructions="You are a helpful assistant...",
-        tools=["my_tool"]
     )
     register_agent(my_agent)
 
-    # Run orchestrator
-    orchestrator = AgentOrchestrator()
-    result = await orchestrator.run(
-        user_query="Do something",
-        context_data={"database_connector": db}
-    )
+    # Run it
+    async def main() -> None:
+        answer = await BaseAgentRunner().execute(
+            agent_name="my_agent",
+            context=AgentContext(database_connector=None),  # This agent uses no database
+            session=AgentSession(session_id="quick-start"),
+            input_text="Do something",
+        )
+        print(answer)
+
+    asyncio.run(main())
 """
 
 from .core import (
