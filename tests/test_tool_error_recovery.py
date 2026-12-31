@@ -2,6 +2,7 @@
 
 import inspect
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -20,6 +21,10 @@ from sinan_agentic_core.core.tool_error_recovery import (
     ToolErrorRecovery,
     ToolErrorRecoveryConfig,
     build_tool_error_recovery,
+)
+from sinan_agentic_core.utils.turn_budget_context import (
+    sub_agent_turn_budget_scope,
+    turn_budget_scope,
 )
 from tests.conftest import drive_model_input_filter
 
@@ -864,6 +869,20 @@ class TestToolErrorRecoveryIsCapability:
         recovery.record_tool_result("my_tool", json.dumps({"error": "fail"}))
         ctx = RunContextWrapper(context=None)
         assert recovery.instructions(ctx) == recovery.build_instruction_section()
+
+    def test_instructions_stay_silent_for_a_sub_agent(self):
+        recovery = ToolErrorRecovery()
+        recovery.record_tool_result("my_tool", json.dumps({"error": "fail"}))
+        context = SimpleNamespace()
+        ctx = RunContextWrapper(context)
+        section = recovery.build_instruction_section()
+
+        with turn_budget_scope(context):
+            with sub_agent_turn_budget_scope(context, None):
+                assert recovery.instructions(ctx) is None
+                with turn_budget_scope(context):
+                    assert recovery.instructions(ctx) == section
+            assert recovery.instructions(ctx) == section
 
     def test_on_tool_start_then_end_records_error(self):
         recovery = ToolErrorRecovery()

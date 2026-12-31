@@ -18,6 +18,9 @@ As a result:
 - A run started from a tool of another run, or a sub-agent called as a tool,
   neither shows that run's budget nor takes it away, even when several overlap.
 
+The same scopes tell a capability that tracks something else about its run when
+a sub-agent is at work instead (see :func:`is_sub_agent_at_work`).
+
 The context itself holds the budget of the outermost run, which is what stays
 readable once that run has ended.
 
@@ -113,14 +116,20 @@ def sub_agent_turn_budget_scope(context: Any, budget: TurnBudget | None) -> Iter
         yield
 
 
-def is_hidden_from_sub_agent(context: Any, budget: TurnBudget) -> bool:
-    """Whether a sub-agent is at work on *context* and *budget* is not its own.
+def is_sub_agent_at_work(context: Any) -> bool:
+    """Whether the caller is part of a sub-agent called as a tool on *context*.
 
     A sub-agent without a run config runs on its parent's, whose steering would
-    otherwise report the parent's *budget* to it.
+    otherwise report the parent's run to it. A run that a tool of the sub-agent
+    starts is not the sub-agent's, so the answer is False inside it.
     """
     scope = _scope_on(context)
-    return scope is not None and scope.sub_agent and scope.budget is not budget
+    return scope is not None and scope.sub_agent
+
+
+def is_hidden_from_sub_agent(context: Any, budget: TurnBudget) -> bool:
+    """Whether a sub-agent is at work on *context* and *budget* is not its own."""
+    return is_sub_agent_at_work(context) and get_turn_budget(context) is not budget
 
 
 def set_turn_budget(context: Any, budget: TurnBudget) -> None:

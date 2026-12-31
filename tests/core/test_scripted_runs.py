@@ -104,6 +104,18 @@ async def _rescued_run(runner, context, session):
         )
 
 
+def _give_tool(runner, body):
+    """Replace the ``weather`` tool with one that runs *body* in the middle of a run."""
+
+    @function_tool
+    async def delegate() -> str:
+        """Hand part of the work over."""
+        await body()
+        return "delegated"
+
+    runner.tool_map["weather"] = delegate
+
+
 class BudgetAwareBuilder(InstructionBuilder):
     """Instructions whose default sections include the budget the context carries."""
 
@@ -741,18 +753,6 @@ class TestARunShowsNoBudgetButItsOwn:
         return context
 
     @staticmethod
-    def _give_tool(runner, body):
-        """Have the assistant's first tool run *body* in the middle of its run."""
-
-        @function_tool
-        async def delegate() -> str:
-            """Hand part of the work over."""
-            await body()
-            return "delegated"
-
-        runner.tool_map["weather"] = delegate
-
-    @staticmethod
     async def _nested_instructions(outer, context, **kwargs):
         """Run the budget-aware agent as a tool would, and return what it was told."""
         inner = BaseAgentRunner()
@@ -894,7 +894,7 @@ class TestARunShowsNoBudgetButItsOwn:
             )
             after.append(get_turn_budget(context))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -921,7 +921,7 @@ class TestARunShowsNoBudgetButItsOwn:
             told.extend(await self._chat_instructions(answer, context))
             after.append(get_turn_budget(context))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -953,7 +953,7 @@ class TestARunShowsNoBudgetButItsOwn:
             ):
                 between.append((event["event"], get_turn_budget(context)))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -975,7 +975,7 @@ class TestARunShowsNoBudgetButItsOwn:
             await self._nested_instructions(runner, context, turn_budget=TurnBudget())
             after.append(get_turn_budget(context))
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -992,7 +992,7 @@ class TestARunShowsNoBudgetButItsOwn:
         async def delegate():
             set_turn_budget(context, replacement)
 
-        self._give_tool(runner, delegate)
+        _give_tool(runner, delegate)
         with scripted_run(
             runner,
             [function_call("delegate", {}, call_id="call-delegate")],
@@ -1148,3 +1148,102 @@ class TestASubAgentShowsNoBudgetButItsOwn:
         self._assert_helper_kept_to_its_own(model, None)
         assert "9 turns" in _steering_text(model.last_call)
         assert get_turn_budget(context) is lead_budget
+
+
+class TestASubAgentReadsNoRecoveryAdviceOfItsParent:
+    """A sub-agent with no run config of its own runs on its parent's.
+
+    That config carries the parent's recovery advice, which would order the
+    sub-agent away from a tool it has never called.
+    """
+
+    STOP = "STOP: failing_lookup has failed 3 times"
+
+    @pytest.fixture
+    def runner(self, runner):
+        """A runner whose ``lead`` calls ``helper``, both holding the failing tool."""
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="helper",
+                description="takes a part of the work",
+                instructions=PERSONA,
+                tools=["failing_lookup", "weather"],
+            )
+        )
+        runner.agent_registry.register(
+            AgentDefinition(
+                name="lead",
+                description="hands part of the work over",
+                instructions="You lead the work.",
+                tools=["failing_lookup", "helper"],
+            )
+        )
+        return runner
+
+    @staticmethod
+    def _failures(count):
+        """The model calls of an agent retrying the failing tool with the same arguments."""
+        return [
+            [function_call("failing_lookup", {"city": "Paris"}, call_id=f"{FAILING_CALL_ID}-{n}")]
+            for n in range(count)
+        ]
+
+    @pytest.mark.parametrize("mode", EXECUTE_MODES)
+    async def test_only_the_parent_reads_the_advice_on_its_failures(
+        self, runner, context, session, mode
+    ):
+        with scripted_run(
+            runner,
+            *self._failures(3),
+            [function_call("helper", {"input": "part"}, call_id="call-helper")],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        ) as model:
+            await runner.execute(
+                "lead", context, session, input_text="go", error_recovery=True, **mode
+            )
+
+        before, helper, after = model.calls[3:]
+        assert helper.system_instructions == PERSONA
+        assert _steering_text(helper) == ""
+        assert self.STOP in _steering_text(before)
+        assert self.STOP in _steering_text(after)
+
+    async def test_a_run_started_by_the_sub_agents_tool_reads_its_own_advice(
+        self, runner, context, session
+    ):
+        """That run is not a sub-agent call, although it starts inside one."""
+        inner = BaseAgentRunner()
+        inner.agent_registry = runner.agent_registry
+        inner.tool_map = runner.tool_map
+        told: list[str] = []
+
+        async def delegate():
+            with scripted_run(
+                inner, *self._failures(1), [assistant_message("Inner answer.")]
+            ) as model:
+                await inner.execute(
+                    "assistant",
+                    context,
+                    AgentSession("inner"),
+                    input_text="part",
+                    error_recovery=True,
+                )
+            told.extend(_steering_text(call) for call in model.calls)
+
+        _give_tool(runner, delegate)
+        with scripted_run(
+            runner,
+            *self._failures(3),
+            [function_call("helper", {"input": "part"}, call_id="call-helper")],
+            [function_call("delegate", {}, call_id="call-delegate")],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        ) as model:
+            await runner.execute("lead", context, session, input_text="go", error_recovery=True)
+
+        assert told[0] == ""
+        assert "Tool Error Recovery" in told[1]
+        assert "STOP" not in told[1]
+        assert [_steering_text(call) for call in model.calls[4:6]] == ["", ""]
+        assert self.STOP in _steering_text(model.last_call)
