@@ -22,6 +22,7 @@ from agents import (
     Agent,
     MaxTurnsExceeded,
     ModelBehaviorError,
+    RunInputQueue,
     function_tool,
 )
 from agents.testing import (
@@ -42,7 +43,7 @@ from sinan_agentic_core.instructions import InstructionBuilder
 from sinan_agentic_core.registry.agent_registry import AgentDefinition, AgentRegistry
 from sinan_agentic_core.registry.guardrail_registry import GuardrailRegistry
 from sinan_agentic_core.registry.tool_registry import ToolDefinition, ToolRegistry
-from sinan_agentic_core.services import chat, chat_with_hooks
+from sinan_agentic_core.services import chat, chat_streamed, chat_with_hooks
 from sinan_agentic_core.session.agent_session import AgentSession
 from sinan_agentic_core.utils import get_turn_budget, set_turn_budget
 from tests.conftest import make_completion_usage, scripted_run
@@ -113,17 +114,36 @@ async def _chat_answer(message, **kwargs):
     return result["response"]
 
 
-async def _chat_with_hooks_answer(message, **kwargs):
-    """Answer one turn with ``chat_with_hooks()``, read to the end."""
-    events = [event async for event in chat_with_hooks(message, **kwargs)]
-    assert events[-1]["event"] == "answer", events
-    return events[-1]["data"]["response"]
+def _chat_streamed_with_queue(message, **kwargs):
+    """Stream one turn with ``chat_streamed()``, open to messages while it runs."""
+    return chat_streamed(message, input_queue=RunInputQueue(), **kwargs)
 
 
-CHAT_ANSWERS = [
-    pytest.param(_chat_answer, id="chat"),
-    pytest.param(_chat_with_hooks_answer, id="chat_with_hooks"),
-]
+def _read_to_the_end(stream):
+    """Answer one turn with the chat generator *stream*."""
+
+    async def answer(message, **kwargs):
+        events = [event async for event in stream(message, **kwargs)]
+        assert events[-1]["event"] == "answer", events
+        return events[-1]["data"]["response"]
+
+    return answer
+
+
+CHAT_STREAMS = {
+    "chat_with_hooks": chat_with_hooks,
+    "chat_streamed": chat_streamed,
+    "chat_streamed_with_queue": _chat_streamed_with_queue,
+}
+CHAT_ANSWERS = {
+    "chat": _chat_answer,
+    **{name: _read_to_the_end(stream) for name, stream in CHAT_STREAMS.items()},
+}
+# The events a chat generator yields as a tool starts.
+TOOL_START_EVENTS = {"tool_start", "tool_call"}
+
+each_chat_stream = pytest.mark.parametrize("stream", CHAT_STREAMS.values(), ids=CHAT_STREAMS)
+each_chat_answer = pytest.mark.parametrize("answer", CHAT_ANSWERS.values(), ids=CHAT_ANSWERS)
 
 
 class Extraction(BaseModel):
@@ -750,13 +770,17 @@ class TestARunShowsNoBudgetButItsOwn:
         )
 
     async def _chat_instructions(self, answer, context):
-        """Answer one chat turn with a budget-aware agent, and return what it was told."""
-        agent = self._chatty([assistant_message("Chat answer.")])
+        """Answer one chat turn that calls a tool, and return what each model call was told."""
+        agent = self._chatty(
+            [function_call("weather", {"city": "Paris"}, call_id=WEATHER_CALL_ID)],
+            [assistant_message("Chat answer.")],
+            tools=[weather],
+        )
 
         response = await answer("hi", agent=agent, session=AgentSession("chat"), context=context)
 
         assert response == "Chat answer."
-        return agent.model.calls[0].system_instructions
+        return [call.system_instructions for call in agent.model.calls]
 
     @pytest.mark.parametrize("mode", EXECUTE_MODES)
     async def test_execute_shows_no_earlier_budget(self, runner, used_context, session, mode):
@@ -775,9 +799,9 @@ class TestARunShowsNoBudgetButItsOwn:
         assert model.calls[0].system_instructions == PERSONA
         assert get_turn_budget(used_context) is None
 
-    @pytest.mark.parametrize("answer", CHAT_ANSWERS)
+    @each_chat_answer
     async def test_a_chat_turn_shows_no_earlier_budget(self, used_context, answer):
-        assert await self._chat_instructions(answer, used_context) == PERSONA
+        assert await self._chat_instructions(answer, used_context) == [PERSONA, PERSONA]
         assert get_turn_budget(used_context) is None
 
     async def test_execute_of_an_unknown_agent_clears_the_earlier_budget(
@@ -804,15 +828,17 @@ class TestARunShowsNoBudgetButItsOwn:
         assert not result["success"]
         assert get_turn_budget(used_context) is None
 
-    async def test_chat_with_hooks_of_an_unknown_agent_clears_the_earlier_budget(
-        self, used_context, session
+    @each_chat_stream
+    async def test_a_chat_stream_of_an_unknown_agent_clears_the_earlier_budget(
+        self, used_context, session, stream
     ):
-        stream = chat_with_hooks("hi", agent_name="missing", session=session, context=used_context)
+        events = stream("hi", agent_name="missing", session=session, context=used_context)
 
-        assert [event["event"] async for event in stream] == ["thinking", "error"]
+        assert [event["event"] async for event in events][-1] == "error"
         assert get_turn_budget(used_context) is None
 
-    async def test_another_task_can_close_a_chat_with_hooks_early(self, used_context, session):
+    @each_chat_stream
+    async def test_another_task_can_close_a_chat_stream_early(self, used_context, session, stream):
         """A context variable set in one task cannot be reset in another."""
 
         @function_tool
@@ -824,13 +850,13 @@ class TestARunShowsNoBudgetButItsOwn:
         agent = self._chatty(
             [function_call("never_returns", {}, call_id="call-1")], tools=[never_returns]
         )
-        stream = chat_with_hooks("hi", agent=agent, session=session, context=used_context)
-        async for event in stream:
-            if event["event"] == "tool_start":
+        events = stream("hi", agent=agent, session=session, context=used_context)
+        async for event in events:
+            if event["event"] in TOOL_START_EVENTS:
                 break
 
         async def close():
-            await stream.aclose()
+            await events.aclose()
 
         await asyncio.create_task(close())
 
@@ -843,8 +869,8 @@ class TestARunShowsNoBudgetButItsOwn:
         with scripted_run(runner, [assistant_message("One.")], [assistant_message("Two.")]):
             await runner.execute("aware_assistant", bare_context, session, input_text="hi")
             await runner.run_agent("aware_assistant", session, bare_context, "hi")
-        for answer in (_chat_answer, _chat_with_hooks_answer):
-            assert await self._chat_instructions(answer, bare_context) == PERSONA
+        for answer in CHAT_ANSWERS.values():
+            assert await self._chat_instructions(answer, bare_context) == [PERSONA, PERSONA]
 
     async def test_overlapping_nested_runs_leave_the_outer_budget_alone(
         self, runner, context, session
@@ -879,7 +905,7 @@ class TestARunShowsNoBudgetButItsOwn:
         assert (budget.extensions_used, nested_budget.extensions_used) == (1, 0)
         assert get_turn_budget(context) is budget
 
-    @pytest.mark.parametrize("answer", CHAT_ANSWERS)
+    @each_chat_answer
     async def test_a_nested_chat_leaves_the_outer_budget_alone(
         self, runner, context, session, answer
     ):
@@ -888,7 +914,7 @@ class TestARunShowsNoBudgetButItsOwn:
         after: list[TurnBudget | None] = []
 
         async def delegate():
-            told.append(await self._chat_instructions(answer, context))
+            told.extend(await self._chat_instructions(answer, context))
             after.append(get_turn_budget(context))
 
         self._give_tool(runner, delegate)
@@ -900,13 +926,14 @@ class TestARunShowsNoBudgetButItsOwn:
         ):
             await runner.execute("assistant", context, session, input_text="go", turn_budget=budget)
 
-        assert told == [PERSONA]
+        assert told == [PERSONA, PERSONA]
         assert after[0] is budget
         assert budget.extensions_used == 1
         assert get_turn_budget(context) is budget
 
+    @each_chat_stream
     async def test_an_outer_run_keeps_its_budget_between_the_events_of_a_nested_chat(
-        self, runner, context, session
+        self, runner, context, session, stream
     ):
         budget = TurnBudget(default_turns=5)
         chatty = self._chatty(
@@ -917,7 +944,7 @@ class TestARunShowsNoBudgetButItsOwn:
         between: list[tuple[str, TurnBudget | None]] = []
 
         async def delegate():
-            async for event in chat_with_hooks(
+            async for event in stream(
                 "hi", agent=chatty, session=AgentSession("chat"), context=context
             ):
                 between.append((event["event"], get_turn_budget(context)))
@@ -930,7 +957,8 @@ class TestARunShowsNoBudgetButItsOwn:
         ):
             await runner.execute("assistant", context, session, input_text="go", turn_budget=budget)
 
-        assert {"tool_start", "tool_end", "answer"} <= {name for name, _ in between}
+        names = {name for name, _ in between}
+        assert "answer" in names and names & TOOL_START_EVENTS
         assert all(seen is budget for _, seen in between)
         assert [call.system_instructions for call in chatty.model.calls] == [PERSONA, PERSONA]
 
