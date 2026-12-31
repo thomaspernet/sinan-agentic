@@ -1258,6 +1258,7 @@ class TestTheLostCacheWarningReadsOneAgentsRun:
     """
 
     HELPER_CALL = function_call("helper", {"input": "part"}, call_id="call-helper")
+    HELPER_HANDOFF = function_call("transfer_to_specialist", {}, call_id="call-handoff")
 
     @pytest.fixture
     def warnings(self, caplog):
@@ -1369,10 +1370,7 @@ class TestTheLostCacheWarningReadsOneAgentsRun:
 
         assert len(warnings()) == 1
 
-    async def test_a_handoff_inside_a_sub_agent_with_a_budget_is_reported(
-        self, runner, context, session, warnings
-    ):
-        """That sub-agent has a guard of its own, which reads its run and no other."""
+    def _register_lead_of_a_helper_that_hands_off(self, runner):
         self._register(runner, "specialist", PERSONA)
         self._register(
             runner,
@@ -1383,10 +1381,21 @@ class TestTheLostCacheWarningReadsOneAgentsRun:
         )
         self._register(runner, "lead", "You lead the work.", tools=["helper"])
 
+    @staticmethod
+    def _assert_only_handoffs_reported(warnings, count):
+        shapes = f"previous: {len('You help.')} chars, current: {len(PERSONA)} chars"
+        assert [shapes in warning for warning in warnings()] == [True] * count
+
+    async def test_a_handoff_inside_a_sub_agent_with_a_budget_is_reported(
+        self, runner, context, session, warnings
+    ):
+        """That sub-agent has a guard of its own, which reads its run and no other."""
+        self._register_lead_of_a_helper_that_hands_off(runner)
+
         with scripted_run(
             runner,
             [self.HELPER_CALL],
-            [function_call("transfer_to_specialist", {}, call_id="call-handoff")],
+            [self.HELPER_HANDOFF],
             [assistant_message("Part done.")],
             [assistant_message("All done.")],
         ):
@@ -1398,5 +1407,64 @@ class TestTheLostCacheWarningReadsOneAgentsRun:
                 turn_budget=TurnBudget(default_turns=9),
             )
 
-        (warning,) = warnings()
-        assert f"previous: {len('You help.')} chars, current: {len(PERSONA)} chars" in warning
+        self._assert_only_handoffs_reported(warnings, 1)
+
+    async def test_a_sub_agent_called_twice_in_a_row_is_compared_within_each_call(
+        self, runner, context, session, warnings
+    ):
+        self._register_lead_of_a_helper_that_hands_off(runner)
+
+        with scripted_run(
+            runner,
+            [self.HELPER_CALL],
+            [self.HELPER_HANDOFF],
+            [assistant_message("Part one done.")],
+            [function_call("helper", {"input": "rest"}, call_id="call-helper-again")],
+            [self.HELPER_HANDOFF],
+            [assistant_message("Part two done.")],
+            [assistant_message("All done.")],
+        ):
+            await runner.execute("lead", context, session, input_text="go")
+
+        self._assert_only_handoffs_reported(warnings, 2)
+
+    async def test_a_sub_agent_called_twice_in_parallel_is_compared_within_each_call(
+        self, runner, context, session, warnings
+    ):
+        self._register_lead_of_a_helper_that_hands_off(runner)
+
+        with scripted_run(
+            runner,
+            [
+                function_call("helper", {"input": "one"}, call_id="call-one"),
+                function_call("helper", {"input": "two"}, call_id="call-two"),
+            ],
+            [self.HELPER_HANDOFF],
+            [self.HELPER_HANDOFF],
+            [assistant_message("Part one done.")],
+            [assistant_message("Part two done.")],
+            [assistant_message("All done.")],
+        ) as model:
+            await runner.execute("lead", context, session, input_text="go")
+
+        overlapping = [call.system_instructions for call in model.calls[1:5]]
+        assert overlapping == ["You help.", "You help.", PERSONA, PERSONA]
+        self._assert_only_handoffs_reported(warnings, 2)
+
+    async def test_a_parent_built_once_and_run_twice_compares_each_call_on_its_own(
+        self, runner, context, warnings
+    ):
+        self._register_lead_of_a_helper_that_hands_off(runner)
+        one_run = [
+            [self.HELPER_CALL],
+            [self.HELPER_HANDOFF],
+            [assistant_message("Part done.")],
+            [assistant_message("All done.")],
+        ]
+
+        with scripted_run(runner, *one_run, *one_run):
+            lead = await runner.create_agent("lead", context)
+            await Runner.run(lead, "go", context=context)
+            await Runner.run(lead, "go again", context=context)
+
+        self._assert_only_handoffs_reported(warnings, 2)
