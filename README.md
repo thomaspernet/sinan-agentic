@@ -1677,9 +1677,9 @@ When a `TurnBudget` is provided, the runner:
 
 If using `InstructionBuilder`, the `turn_budget_section()` method is included in the default section order and automatically reads the budget from context.
 
-A budget belongs to one run. It stays readable with `get_turn_budget(context)` after its run ends, until the next `execute()`, `run_agent()` or `chat()` starts on the same context and clears it. A run any of them starts without a budget therefore never shows its agent the turns an earlier run spent. A budget you set yourself with `set_turn_budget()` before the run is cleared too, so pass it to `execute()` as `turn_budget=` instead.
+A budget belongs to one run. It stays readable with `get_turn_budget(context)` after its run ends, until the next `execute()`, `run_agent()`, `chat()` or `chat_with_hooks()` starts on the same context and clears it. A run any of them starts without a budget therefore never shows its agent the turns an earlier run spent. A budget you set yourself with `set_turn_budget()` before the run is cleared too, so pass it to `execute()` as `turn_budget=` instead.
 
-A run that `execute()`, `run_agent()` or `chat()` starts from inside a tool of another run, on the same context, sees its own budget or none. The outer run keeps its own.
+A run that `execute()`, `run_agent()`, `chat()` or `chat_with_hooks()` starts from inside a tool of another run, on the same context, sees its own budget or none. The outer run keeps its own.
 
 ### Turn budget for sub-agents (agent-as-tool)
 

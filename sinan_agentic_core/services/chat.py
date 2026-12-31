@@ -305,9 +305,12 @@ async def chat_with_hooks(
     try:
         yield {"event": "thinking", "data": {"message": "Analyzing your question..."}}
 
-        resolved = _resolve_agent(
-            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
-        )
+        # An unknown agent clears an earlier run's budget too, as in chat(). The run opens
+        # a scope of its own: one held across a yield would reach the code reading this.
+        with turn_budget_scope(context):
+            resolved = _resolve_agent(
+                agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+            )
         await session.add_items([{"role": "user", "content": message}])
         history = await session.get_items()
 
@@ -329,7 +332,8 @@ async def chat_with_hooks(
             if error_handlers is not None:
                 run_kwargs["error_handlers"] = error_handlers
 
-            return await Runner.run(**run_kwargs)
+            with turn_budget_scope(context):
+                return await Runner.run(**run_kwargs)
 
         task = asyncio.create_task(_run())
         # The hooks have queued every event by the time the run ends, so None comes last.
