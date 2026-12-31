@@ -19,7 +19,10 @@ from sinan_agentic_core.core.turn_budget import (
     build_turn_budget,
 )
 from sinan_agentic_core.utils import get_turn_budget, set_turn_budget
-from sinan_agentic_core.utils.turn_budget_context import turn_budget_scope
+from sinan_agentic_core.utils.turn_budget_context import (
+    sub_agent_turn_budget_scope,
+    turn_budget_scope,
+)
 from tests.conftest import drive_model_input_filter
 
 # ------------------------------------------------------------------ #
@@ -303,6 +306,31 @@ class TestTurnBudgetContextAccessor:
             assert get_turn_budget(context) is budget
 
         assert get_turn_budget(context) is budget
+
+    @pytest.mark.parametrize("own", [None, TurnBudget()], ids=["without_budget", "with_budget"])
+    def test_a_sub_agent_leaves_the_budget_on_the_context_alone(self, own):
+        """No run is in progress here, as when an application builds the parent itself."""
+        context = SimpleNamespace()
+        budget = TurnBudget()
+        set_turn_budget(context, budget)
+
+        with sub_agent_turn_budget_scope(context, own):
+            assert get_turn_budget(context) is own
+            set_turn_budget(context, TurnBudget())
+
+        assert get_turn_budget(context) is budget
+
+    def test_a_budget_steers_no_sub_agent_but_its_own(self):
+        context = SimpleNamespace()
+        ctx = RunContextWrapper(context)
+        parent, own = TurnBudget(default_turns=9), TurnBudget(default_turns=3)
+
+        with turn_budget_scope(context):
+            set_turn_budget(context, parent)
+            with sub_agent_turn_budget_scope(context, own):
+                assert parent.instructions(ctx) is None
+                assert "3 turns" in own.instructions(ctx)
+            assert "9 turns" in parent.instructions(ctx)
 
 
 # ------------------------------------------------------------------ #

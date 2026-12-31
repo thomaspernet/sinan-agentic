@@ -36,6 +36,8 @@ from typing import Any
 from agents import RunContextWrapper, Tool
 from pydantic import BaseModel, ConfigDict
 
+from ..utils.tool_helpers import unwrap_context
+from ..utils.turn_budget_context import is_hidden_from_sub_agent
 from .capabilities import Capability
 from .turn_budget_tool import request_extension_tool
 
@@ -193,7 +195,9 @@ class TurnBudget(Capability):
         self.extension_reasons.clear()
 
     def instructions(self, ctx: RunContextWrapper[Any]) -> str | None:
-        """Capability hook — return the current budget steering fragment."""
+        """Capability hook — return the budget steering fragment, for its own run only."""
+        if is_hidden_from_sub_agent(unwrap_context(ctx), self):
+            return None
         return self.build_instruction_section()
 
     def on_llm_start(
