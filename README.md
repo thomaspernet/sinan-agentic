@@ -1692,6 +1692,7 @@ Sub-agents running via `.as_tool()` can have their own independent turn budget. 
 agents:
   writer_agent:
     model: gpt-4o-mini
+    description: Execute write operations on the database.
     max_turns: 10
     turn_budget:
       default_turns: 5
