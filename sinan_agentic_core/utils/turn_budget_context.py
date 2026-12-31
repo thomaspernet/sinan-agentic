@@ -8,8 +8,10 @@ where a budget is stored is known here and nowhere else.
 A budget belongs to one run, while a context can serve several. The runner,
 ``chat()``, ``chat_with_hooks()`` and ``chat_streamed()`` open a
 :func:`turn_budget_scope` for each run they start, and inside it these accessors
-answer for that run alone. A sub-agent the runner wraps as a tool is built and
-called inside a :func:`sub_agent_turn_budget_scope`, which does the same for it.
+answer for that run alone. A sub-agent wrapped as a tool, by the runner or by
+``create_agent_from_registry()``, is called inside a
+:func:`sub_agent_turn_budget_scope`, which does the same for it. The runner also
+builds it inside one, because that is when it writes the instructions.
 As a result:
 
 - A run following another on the same context starts with no budget.
