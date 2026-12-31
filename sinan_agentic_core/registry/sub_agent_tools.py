@@ -9,14 +9,20 @@ the agent whichever path builds it, wrapped on the same terms.
 
 Each builder builds the sub-agent its own way and adds what only it can carry:
 the runner runs a declared ``as_tool_turn_budget`` as a per-run capability,
-which a factory-built agent has no run to hold.
+which a factory-built agent has no run to hold. Both pass the wrapped tool to
+:func:`call_on_own_turn_budget`, so neither shows a sub-agent its parent's budget.
 """
 
 import logging
 from collections.abc import Mapping
 from typing import Any
 
+from agents import FunctionTool
+from agents.tool_context import ToolContext
+
 from ..core.errors import structured_tool_error
+from ..core.turn_budget import TurnBudget
+from ..utils.turn_budget_context import sub_agent_turn_budget_scope
 from .agent_registry import AgentDefinition, AgentRegistry
 
 logger = logging.getLogger(__name__)
@@ -86,3 +92,16 @@ def sub_agent_tool_kwargs(sub_agent: AgentDefinition) -> dict[str, Any]:
     elif sub_agent.as_tool_max_turns is not None:
         kwargs["max_turns"] = sub_agent.as_tool_max_turns
     return kwargs
+
+
+def call_on_own_turn_budget(tool: FunctionTool, budget: TurnBudget | None) -> None:
+    """Have each call of a sub-agent's *tool* see *budget*, or none, not its parent's."""
+    invoke = tool.on_invoke_tool
+
+    # The SDK reads this annotation to decide which context it passes: typed as a plain
+    # RunContextWrapper, the sub-agent's run would lose the tool call it answers.
+    async def invoke_on_own_budget(ctx: ToolContext[Any], arguments: str) -> Any:
+        with sub_agent_turn_budget_scope(ctx.context, budget):
+            return await invoke(ctx, arguments)
+
+    tool.on_invoke_tool = invoke_on_own_budget

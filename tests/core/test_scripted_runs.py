@@ -15,6 +15,7 @@ actually sent, not from a captured kwarg.
 
 import asyncio
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -37,10 +38,12 @@ from pydantic import BaseModel
 from sinan_agentic_core.core.base_runner import BaseAgentRunner
 from sinan_agentic_core.core.capabilities.steering import STEERING_ITEM_ROLE
 from sinan_agentic_core.core.model_retry import ModelRetryConfig
+from sinan_agentic_core.core.run_config import build_run_config
 from sinan_agentic_core.core.tool_error_recovery import ToolErrorRecovery
 from sinan_agentic_core.core.turn_budget import TurnBudget
 from sinan_agentic_core.core.usage import completion_usage_record
 from sinan_agentic_core.instructions import InstructionBuilder
+from sinan_agentic_core.registry.agent_factory import create_agent_from_registry
 from sinan_agentic_core.registry.agent_registry import AgentDefinition, AgentRegistry
 from sinan_agentic_core.registry.guardrail_registry import GuardrailRegistry
 from sinan_agentic_core.registry.tool_registry import ToolDefinition, ToolRegistry
@@ -1119,4 +1122,29 @@ class TestASubAgentShowsNoBudgetButItsOwn:
 
         self._assert_helper_kept_to_its_own(model, helper_budget)
         assert lead_budget.extensions_used == 0
+        assert get_turn_budget(context) is lead_budget
+
+    async def test_a_factory_built_parent_keeps_its_budget_to_itself(
+        self, runner, context, helper_budget
+    ):
+        """A sub-agent built there runs no soft budget, so it is told of none at all."""
+        lead_budget = TurnBudget(default_turns=9)
+        set_turn_budget(context, lead_budget)
+        with patch(
+            "sinan_agentic_core.registry.agent_factory.get_agent_registry",
+            return_value=runner.agent_registry,
+        ):
+            lead = create_agent_from_registry("lead")
+        model = ScriptedModel(self._script(None, None))
+
+        await Runner.run(
+            lead,
+            "go",
+            context=context,
+            run_config=replace(build_run_config(lead, [lead_budget]), model=model),
+        )
+
+        model.assert_complete()
+        self._assert_helper_kept_to_its_own(model, None)
+        assert "9 turns" in _steering_text(model.last_call)
         assert get_turn_budget(context) is lead_budget

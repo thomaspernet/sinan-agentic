@@ -31,7 +31,11 @@ from .agent_instructions import bind_instructions
 from .agent_registry import AgentDefinition, get_agent_registry
 from .guardrail_registry import attach_tool_input_guardrails, get_guardrail_registry
 from .hosted_tools import resolve_hosted_tools
-from .sub_agent_tools import resolve_agent_tools, sub_agent_tool_kwargs
+from .sub_agent_tools import (
+    call_on_own_turn_budget,
+    resolve_agent_tools,
+    sub_agent_tool_kwargs,
+)
 from .tool_registry import get_tool_registry
 
 
@@ -65,7 +69,9 @@ def create_agent_from_registry(
     A sub-agent declaring ``as_tool_turn_budget`` is capped at the budget's hard
     ceiling here, but the soft budget itself — its steering, its
     ``request_extension`` tool and its turn counting — is a per-run capability,
-    so it runs only under ``BaseAgentRunner``.
+    so it runs only under ``BaseAgentRunner``. A sub-agent built here is
+    therefore shown no budget, not even its parent's when the caller runs the
+    parent with one.
 
     NOTE: run-level settings are not wired here — they belong to the run, not
     the agent, so a caller driving ``Runner`` themselves passes them in.
@@ -180,10 +186,13 @@ def _wrap_sub_agent(sub_agent: AgentDefinition) -> Tool:
     its definition and on the run config :func:`build_run_config` derives for
     it, so its own guardrails and tool-output trimming apply inside the call.
     A sub-agent that has a run config runs on it in place of its parent's.
+    It runs no soft turn budget, so each call hides its parent's from it.
     """
     as_tool_kwargs = sub_agent_tool_kwargs(sub_agent)
     tool_agent = create_agent_from_registry(sub_agent.name)
     run_config = build_run_config(tool_agent)
     if run_config is not None:
         as_tool_kwargs["run_config"] = run_config
-    return tool_agent.as_tool(**as_tool_kwargs)
+    tool = tool_agent.as_tool(**as_tool_kwargs)
+    call_on_own_turn_budget(tool, None)
+    return tool
