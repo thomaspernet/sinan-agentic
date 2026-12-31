@@ -1202,6 +1202,8 @@ After repeated identical failures:
   Move on to your next task, try a completely different approach, or return your partial results.
 ```
 
+Only the agent whose calls failed is told this. A [sub-agent it calls as a tool](#structured-agent-as-tool) is not, even when it has the same tool.
+
 ### YAML configuration
 
 Recovery is on by default for every YAML agent. The `error_recovery:` shorthand turns it off, or on with the defaults; the `capabilities:` list turns it on and tunes it:

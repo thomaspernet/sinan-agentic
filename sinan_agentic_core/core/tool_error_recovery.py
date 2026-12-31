@@ -36,6 +36,8 @@ from agents import RunContextWrapper, Tool
 from agents.tool_context import ToolContext
 from pydantic import BaseModel, ConfigDict
 
+from ..utils.tool_helpers import unwrap_context
+from ..utils.turn_budget_context import is_sub_agent_at_work
 from .capabilities import Capability
 
 logger = logging.getLogger(__name__)
@@ -272,7 +274,14 @@ class ToolErrorRecovery(Capability):
         self._pending_args.clear()
 
     def instructions(self, ctx: RunContextWrapper[Any]) -> str | None:
-        """Capability hook — return current recovery guidance, or None when clean."""
+        """Capability hook — return current recovery guidance, or None when clean.
+
+        A sub-agent called as a tool may run on its parent's run config, which
+        carries this tracker. It made none of the calls tracked here, since the
+        parent's hooks do not fire for its tools, so it is told nothing.
+        """
+        if is_sub_agent_at_work(unwrap_context(ctx)):
+            return None
         return self.build_instruction_section() or None
 
     def on_tool_start(
