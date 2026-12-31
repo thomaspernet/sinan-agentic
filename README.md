@@ -480,6 +480,7 @@ if catalog.is_enabled("web_search_agent", config=my_config):
         name="web_search_agent",
         model=cfg.model,
         description=cfg.description,
+        instructions="Search the web to answer the question.",
         tools=cfg.tools,
         hosted_tools=[get_web_search_tool],  # web search is built in Python
     ))
