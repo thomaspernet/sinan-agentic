@@ -486,9 +486,11 @@ async def chat_streamed(
         raise ValueError("'session' is required")
     result: RunResultStreaming | None = None
     try:
-        resolved = _resolve_agent(
-            agent, agent_name, model_override, prompt_cache_key, effort, verbosity
-        )
+        # An unknown agent clears an earlier run's budget too, as in chat().
+        with turn_budget_scope(context):
+            resolved = _resolve_agent(
+                agent, agent_name, model_override, prompt_cache_key, effort, verbosity
+            )
         await session.add_items([{"role": "user", "content": message}])
         history = await session.get_items()
 
@@ -504,7 +506,10 @@ async def chat_streamed(
         if error_handlers is not None:
             run_kwargs["error_handlers"] = error_handlers
 
-        result = Runner.run_streamed(**run_kwargs)
+        # The run works in a task of its own, which inherits the scope, so the scope closes
+        # before the first event: held across a yield, it would reach the code reading this.
+        with turn_budget_scope(context):
+            result = Runner.run_streamed(**run_kwargs)
 
         partial_output = PartialOutput()
         tools_called: list[str] = []

@@ -6,8 +6,9 @@ knowing the storage detail. Every write and read goes through this module, so
 where a budget is stored is known here and nowhere else.
 
 A budget belongs to one run, while a context can serve several. The runner,
-``chat()`` and ``chat_with_hooks()`` open a :func:`turn_budget_scope` for each run
-they start, and inside it these accessors answer for that run alone:
+``chat()``, ``chat_with_hooks()`` and ``chat_streamed()`` open a
+:func:`turn_budget_scope` for each run they start, and inside it these accessors
+answer for that run alone:
 
 - A run following another on the same context starts with no budget.
 - A run started from a tool of another run neither shows that run's budget nor
@@ -87,9 +88,10 @@ def set_turn_budget(context: Any, budget: TurnBudget) -> None:
     """Carry the active turn budget on the run context.
 
     The value lasts until the next run starts on this context: ``execute()``,
-    ``run_agent()``, ``chat()`` and ``chat_with_hooks()`` all clear it, whoever set
-    it. To give a run a budget, pass ``execute(turn_budget=...)`` or declare it in
-    ``AgentDefinition.capabilities`` rather than setting it here beforehand.
+    ``run_agent()``, ``chat()``, ``chat_with_hooks()`` and ``chat_streamed()`` all
+    clear it, whoever set it. To give a run a budget, pass
+    ``execute(turn_budget=...)`` or declare it in ``AgentDefinition.capabilities``
+    rather than setting it here beforehand.
 
     Called during a run, it replaces that run's budget only.
     """
