@@ -24,7 +24,9 @@ resolve a different string on a later call. The filter remembers what the
 previous call resolved to and warns when a call differs, so instability is
 reported rather than silently paid for. A sub-agent called as a tool may run on
 its parent's filter. Its calls are a conversation of their own, with a prefix of
-their own, so the guard leaves them out.
+their own, so the guard leaves them out. A sub-agent with a budget of its own
+has a filter of its own, which serves every call its parent makes to it. Each
+call is a conversation of its own too, so the filter remembers each separately.
 """
 
 from __future__ import annotations
@@ -32,12 +34,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from typing import Any, cast
+from weakref import WeakKeyDictionary
 
 from agents import RunContextWrapper
 from agents.items import TResponseInputItem
 from agents.run_config import CallModelData, ModelInputData
 
-from ...utils.turn_budget_context import is_steered_by_its_parent
+from ...utils.turn_budget_context import is_steered_by_its_parent, run_in_progress
 from .base import Capability
 
 logger = logging.getLogger(__name__)
@@ -58,9 +61,10 @@ class CapabilitySteering:
     """Append the run's capability fragments to each model call's input.
 
     Implements the SDK's ``CallModelInputFilter`` protocol, so an instance is
-    passed straight to ``RunConfig.call_model_input_filter``. State is per run:
-    build one per run rather than sharing an instance, or the drift guard reads
-    one run's instructions against another's.
+    passed straight to ``RunConfig.call_model_input_filter``. Build one per run
+    rather than sharing an instance: the capabilities it reads are one run's, and
+    the drift guard cannot tell apart two runs an application starts itself. Only
+    the calls of one sub-agent share an instance, as they share its budget.
     """
 
     def __init__(self, capabilities: Sequence[Capability]) -> None:
@@ -74,8 +78,8 @@ class CapabilitySteering:
                 state are the live per-run state each fragment reports.
         """
         self._capabilities = list(capabilities)
-        self._previous_instructions: str | None = None
-        self._seen_a_call = False
+        # What each run's last call resolved to, dropped once the run is over.
+        self._last_instructions: WeakKeyDictionary[object, str | None] = WeakKeyDictionary()
 
     def __call__(self, data: CallModelData[Any]) -> ModelInputData:
         """Return the model input with this call's steering item appended.
@@ -87,7 +91,9 @@ class CapabilitySteering:
         """
         model_data = data.model_data
         if not is_steered_by_its_parent(data.context, self._capabilities):
-            self._warn_on_instruction_drift(model_data.instructions)
+            # A run nothing identifies is the only one this filter serves.
+            run = run_in_progress(data.context) or self
+            self._warn_on_instruction_drift(run, model_data.instructions)
 
         steering = self._steering_text(RunContextWrapper[Any](data.context))
         if steering is None:
@@ -116,18 +122,18 @@ class CapabilitySteering:
             return None
         return FRAGMENT_SEPARATOR.join(fragments)
 
-    def _warn_on_instruction_drift(self, instructions: str | None) -> None:
-        """Warn when this call's resolved instructions differ from the last call's."""
-        if self._seen_a_call and instructions != self._previous_instructions:
+    def _warn_on_instruction_drift(self, run: object, instructions: str | None) -> None:
+        """Warn when this call's resolved instructions differ from *run*'s last call's."""
+        previous = self._last_instructions.get(run, instructions)
+        if instructions != previous:
             logger.warning(
                 "Resolved instructions changed between two model calls of one run "
                 "(previous: %s, current: %s). The provider's cached prefix is lost "
                 "from this call on.",
-                _instructions_shape(self._previous_instructions),
+                _instructions_shape(previous),
                 _instructions_shape(instructions),
             )
-        self._seen_a_call = True
-        self._previous_instructions = instructions
+        self._last_instructions[run] = instructions
 
 
 def build_capability_steering(

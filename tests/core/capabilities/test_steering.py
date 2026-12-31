@@ -263,6 +263,17 @@ class TestTheDriftGuard:
 
         assert len(caplog.records) == 1
 
+    def test_each_call_of_a_sub_agent_with_a_filter_of_its_own_is_read_on_its_own(self, caplog):
+        budget = TurnBudget(default_turns=3)
+        steering = CapabilitySteering([budget])
+
+        with caplog.at_level(logging.WARNING):
+            for instructions in ("helper", "specialist"):
+                with sub_agent_turn_budget_scope(None, budget):
+                    drive_model_input_filter(steering, instructions=instructions)
+
+        assert caplog.records == []
+
     def test_a_run_started_inside_a_sub_agent_is_still_guarded(self, caplog):
         steering = CapabilitySteering([Speaking("steer")])
 

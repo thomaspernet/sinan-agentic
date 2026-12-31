@@ -21,7 +21,8 @@ As a result:
 The same scopes tell a capability that tracks something else about its run when
 a sub-agent is at work instead (see :func:`is_sub_agent_at_work`). They also tell
 the filter that delivers a run's capabilities when it serves a sub-agent of that
-run (see :func:`is_steered_by_its_parent`).
+run (see :func:`is_steered_by_its_parent`), and which of the calls of one
+sub-agent it serves (see :func:`run_in_progress`).
 
 The context itself holds the budget of the outermost run, which is what stays
 readable once that run has ended.
@@ -44,7 +45,8 @@ if TYPE_CHECKING:
 _TURN_BUDGET_ATTR = "turn_budget"
 
 
-@dataclass
+# Compared by identity: two runs are never the same one, however alike they look.
+@dataclass(eq=False)
 class _RunScope:
     """The budget of one run in progress, and the run it was started from.
 
@@ -116,6 +118,17 @@ def sub_agent_turn_budget_scope(context: Any, budget: TurnBudget | None) -> Iter
     )
     with _entered(scope):
         yield
+
+
+def run_in_progress(context: Any) -> object | None:
+    """Return what identifies the run the caller is part of on *context*, or None.
+
+    Each call of a sub-agent is a run of its own, so two calls that share a budget
+    and a run config still answer differently, even in parallel. None means no scope
+    is open, as when an application runs an agent itself. Key what you remember about
+    a run on it weakly, so that it goes with the run.
+    """
+    return _scope_on(context)
 
 
 def is_sub_agent_at_work(context: Any) -> bool:
