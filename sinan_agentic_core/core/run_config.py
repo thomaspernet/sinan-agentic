@@ -21,7 +21,7 @@ run-config-building paths go through :func:`build_model_input_filter` for it
 rather than each deciding what the slot holds.
 
 Usage:
-    from sinan_agentic_core import build_run_config
+    from sinan_agentic_core import build_run_config, create_agent_from_registry
     from agents import Runner
 
     agent = create_agent_from_registry("my_agent")
